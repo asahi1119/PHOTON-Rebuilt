@@ -66,6 +66,8 @@ py -3.12 -m pip install ..\llama.cpp\gguf-py
 py -3.12 .\build.py --llama-source ..\llama.cpp
 ~~~
 
+MSYS2 UCRT64のGCCでビルドする場合は、`gcc`、`g++`、`ninja`、`cmake` にPATHを通し、最初のビルドの前にPowerShellで `$env:CMAKE_GENERATOR = 'Ninja'`、`$env:CC = 'gcc'`、`$env:CXX = 'g++'` を設定します。その後は同じ `build.py` コマンドを実行できます。実行時もUCRT64の `bin` をPATHに含めます。
+
 次のコマンドで変換を開始し、`GGUF>` にファイルのパスを入力します。既定の出力名を使った場合、入力が `model.gguf` なら、2行目でそのファイルを開けます。
 
 ~~~powershell

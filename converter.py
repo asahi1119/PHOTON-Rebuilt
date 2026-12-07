@@ -213,7 +213,8 @@ def convert_source(args,source_path,layout):
             args.calibration_max_tokens=min(args.calibration_max_tokens,parity["context"])
             sidecar=Path(temporary)/"hierarchy.gguf"
             if args.train is None:
-                args.train,args.validation=auto_corpus(Path(temporary),args.chunk)
+                args.train,args.validation=auto_corpus(Path(temporary),args.worker,source_path,
+                                                      args.chunk,args.calibration_max_tokens)
             calibration=calibrate(args,source_path,source_hash,sidecar,parity)
         reader,info=metadata(sidecar)
         try:
@@ -252,21 +253,39 @@ def calibrate(args,source,source_hash,sidecar,parity):
     return train(args,source,source_hash,sidecar)
 
 
-def auto_corpus(directory,chunk):
+def auto_corpus(directory, worker, source, chunk, maximum):
     import random
-    seed=1778
-    rng=random.Random(seed)
-    codes=set()
-    for split,count in (("train",8),("validation",4)):
-        with (directory/(split+".jsonl")).open("w",encoding="utf-8") as stream:
-            for _ in range(count):
-                code=rng.randrange(100,1000)
-                while code in codes:code=rng.randrange(100,1000)
-                codes.add(code)
-                filler="".join(f"Item {i}: review complete.\n" for i in range(chunk//5+2))
-                prompt=f"Inventory record: the active package code is {code}.\n{filler}Question: What is the active package code?\nAnswer:\n"
-                stream.write(json.dumps({"prompt":prompt,"response":str(code)+".\n"})+"\n")
-    return directory/"train.jsonl",directory/"validation.jsonl"
+    from calibration_data import encode_rows
+
+    rng = random.Random(1778)
+    codes = []
+    while len(codes) < 12:
+        code = rng.randrange(100, 1000)
+        if code not in codes:
+            codes.append(code)
+
+    minimum_lines, maximum_lines = 0, chunk
+    lines = min(chunk // 5 + 2, maximum_lines)
+    while minimum_lines <= maximum_lines:
+        filler = "".join(f"Item {i}: review complete.\n" for i in range(lines))
+        rows = [
+            {"prompt": f"Inventory record: the active package code is {code}.\n{filler}"
+                       "Question: What is the active package code?\nAnswer:\n",
+             "response": f"{code}.\n"}
+            for code in codes
+        ]
+        encoded = encode_rows(worker, source, rows)
+        if any(len(row["ids"]) > maximum for row in encoded):
+            maximum_lines = lines - 1
+        elif any(row["prompt_tokens"] < chunk for row in encoded):
+            minimum_lines = lines + 1
+        else:
+            train, validation = directory / "train.jsonl", directory / "validation.jsonl"
+            for path, split_rows in ((train, rows[:8]), (validation, rows[8:])):
+                path.write_text("".join(json.dumps(row) + "\n" for row in split_rows), encoding="utf-8")
+            return train, validation
+        lines = (minimum_lines + maximum_lines) // 2
+    raise ValueError(f"automatic calibration could not fit a {chunk}-token chunk within {maximum} tokens")
 
 
 def run(args):

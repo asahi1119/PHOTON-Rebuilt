@@ -418,7 +418,9 @@ private:
     }
 
     void attach(int index) {
-        require(index >= 0 && llama_batch_ext_set_pos(batch.get(), index, &position),
+        // M-RoPE takes a full position tuple for latents. Match the backend's text positions.
+        const std::array<llama_pos, 4> positions{position, position, position, 0};
+        require(index >= 0 && llama_batch_ext_set_pos(batch.get(), index, positions.data()),
                 "could not append input to the Inkling batch");
         ++position;
     }
@@ -1984,6 +1986,11 @@ static int worker_main(int argc, char ** argv) {
         } else if (argc == 5 && std::string(argv[1]) == "serve-internal") {
             const std::string device = argv[4];
             require(device == "cpu" || device == "cuda", "invalid worker device");
+            llama_log_set([](ggml_log_level level, const char * message, void *) {
+                if (level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR) {
+                    std::cerr << message;
+                }
+            }, nullptr);
             llama_backend_init();
             worker(receive_bundle_config(), argument(argv[2], 1, 1048576),
                    argument(argv[3], 1, 256), device == "cuda");

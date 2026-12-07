@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parent
@@ -36,14 +37,20 @@ def main():
         if binary.suffix.lower()!=".exe":
             parser.error("Windows output must be an .exe file")
         build_dir=ROOT/".build/windows"
+        generator=os.environ.get("CMAKE_GENERATOR", "")
+        platform=["-A","x64"] if not generator or generator.startswith("Visual Studio ") else []
         subprocess.run([
-            "cmake","-S",str(ROOT),"-B",str(build_dir),"-A","x64",
+            "cmake","-S",str(ROOT),"-B",str(build_dir),*platform,
             "-DCMAKE_BUILD_TYPE=Release","-DBUILD_SHARED_LIBS=OFF","-DGGML_CUDA=OFF",
-            f"-DSHINO_LLAMA_SOURCE={headers}",f"-DSHINO_WORKER_DIR={binary.parent}",
-            f"-DSHINO_WORKER_NAME={binary.stem}",
+            f"-DSHINO_LLAMA_SOURCE={headers}",f"-DSHINO_WORKER_DIR={build_dir}",
+            "-DSHINO_WORKER_NAME=photon-core",
         ],check=True)
         subprocess.run(["cmake","--build",str(build_dir),"--config","Release",
                         "--target","photon-core","--parallel"],check=True)
+        # Keep the linker's output inside the build directory so Ninja can use a relative path.
+        built_worker=build_dir/native_name
+        if built_worker != binary:
+            shutil.copy2(built_worker,binary)
         return
     if not (headers/"include/llama.h").is_file() or not (library/"libllama.so").is_file():
         parser.error("specify the matching llama.cpp checkout and shared build with --llama-source and --llama-lib")

@@ -175,7 +175,8 @@ def main():
         split_layout=json.loads(cmd("inspect",shards[-1]).stdout)
         assert split_layout["shards"]==len(shards) and split_layout["embedding_shape"]==[32,260]
         packed=split/"native.photon"
-        cmd("convert",shards[-1],packed,"--calibration-backend","native","--steps","1")
+        cmd("convert",shards[-1],packed,"--calibration-backend","native","--steps","1",
+            "--calibration-max-tokens","128")
         cache=split/"cache"
         result=json.loads(cmd("run",packed,"--bundle-cache",cache,"--max-tokens","4",
                               input="Read the inventory and confirm the package code. "*16).stdout)
@@ -186,6 +187,7 @@ def main():
         for tensor in merged.tensors:
             original=original_tensors[tensor.name]
             assert tensor.tensor_type==original.tensor_type and np.array_equal(tensor.data, original.data)
+        del merged,original_tensors,tensor,original  # Release the GGUF mappings before Windows deletes them.
         with packed.open("rb") as stream:
             assert inspect(stream)[0]["runtime"]["calibration"]["backend"]=="native"
         shards[1].unlink()
