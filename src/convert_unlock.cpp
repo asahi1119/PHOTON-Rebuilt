@@ -202,14 +202,23 @@ static Model load_model(const fs::path & path, bool cuda, int gpu_layers = -1) {
 
 class Session {
 public:
+    // With sequences > 1, further Sessions can share this context (see below).
+    // Each llama context reserves its own scheduler, compute buffer and thread
+    // pool, so spans that alternate share one context instead of using two.
     Session(llama_model * model, int limit, int threads, bool embeddings = true, int rollback = 0,
-            bool compact_kv = false, ggml_backend_sched_eval_callback callback = nullptr, void * callback_data = nullptr)
-        : ctx(nullptr, llama_free), batch(nullptr, llama_batch_ext_free) {
+            bool compact_kv = false, ggml_backend_sched_eval_callback callback = nullptr, void * callback_data = nullptr,
+            int sequences = 1)
+        : batch(nullptr, llama_batch_ext_free), active(std::make_shared<Session *>(this)) {
         width = llama_model_n_embd_inp(model);
-        use_projected_hidden = embeddings && llama_model_n_embd_out(model) != width;
-        capture_projected_hidden = use_projected_hidden;
+        // Toggling llama.cpp's embedding output rebuilds the scheduler. A shared
+        // context would do that at every switch between spans, so it reads the
+        // final norm from the graph, as models with a projected output must.
+        use_graph_hidden = embeddings && (sequences > 1 || llama_model_n_embd_out(model) != width);
+        capture_graph_hidden = use_graph_hidden;
+        output_embeddings = embeddings && !use_graph_hidden;
         auto params = llama_context_default_params();
-        params.n_ctx = limit;
+        params.n_ctx = limit * sequences;
+        params.n_seq_max = sequences;
         params.n_batch = std::min(limit, 256);
         params.n_ubatch = params.n_batch;
         params.n_threads = params.n_threads_batch = threads;
@@ -218,21 +227,35 @@ public:
             params.type_k = GGML_TYPE_Q8_0;
             params.type_v = GGML_TYPE_Q8_0;
         }
-        params.embeddings = embeddings && !use_projected_hidden;
+        params.embeddings = output_embeddings;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        require(!use_projected_hidden || !callback, "projected hidden extraction already uses the backend callback");
-        params.cb_eval = use_projected_hidden ? read_projected_hidden : callback;
-        params.cb_eval_user_data = use_projected_hidden ? this : callback_data;
-        ctx.reset(llama_init_from_model(model, params));
-        require(bool(ctx) && llama_n_ctx(ctx.get()) >= static_cast<unsigned>(limit),
-                "could not allocate Inkling context");
-        batch.reset(llama_batch_ext_init(ctx.get()));
+        require(!use_graph_hidden || !callback, "graph hidden extraction already uses the backend callback");
+        params.cb_eval = use_graph_hidden ? read_graph_hidden : callback;
+        params.cb_eval_user_data = use_graph_hidden ? active.get() : callback_data;
+        auto * context = llama_init_from_model(model, params);
+        require(context != nullptr, "could not allocate Inkling context");
+        ctx.reset(context, llama_free);
+        require(llama_n_ctx_seq(context) >= static_cast<unsigned>(limit), "could not allocate Inkling context");
+        batch.reset(llama_batch_ext_init(context));
         require(bool(batch), "could not allocate Inkling batch");
         batch_size = params.n_batch;
     }
 
+    // Sequence seq of owner's context, for logits only. It holds at most the
+    // per-sequence capacity owner was created with.
+    Session(const Session & owner, llama_seq_id seq)
+        : ctx(owner.ctx), batch(llama_batch_ext_init(owner.ctx.get()), llama_batch_ext_free), active(owner.active),
+          width(owner.width), batch_size(owner.batch_size), seq(seq) {
+        require(seq > 0 && static_cast<uint32_t>(seq) < llama_n_seq_max(ctx.get()), "invalid shared Inkling sequence");
+        require(bool(batch), "could not allocate Inkling batch");
+    }
+
     void reset() {
-        llama_memory_clear(llama_get_memory(ctx.get()), false);
+        if (llama_n_seq_max(ctx.get()) > 1) {
+            require(llama_memory_seq_rm(llama_get_memory(ctx.get()), seq, -1, -1), "could not clear Inkling sequence");
+        } else {
+            llama_memory_clear(llama_get_memory(ctx.get()), false);
+        }
         position = 0;
     }
 
@@ -241,8 +264,8 @@ public:
     }
 
     json state_footprint() const {
-        return {{"positions", position}, {"capacity_positions", llama_n_ctx(ctx.get())},
-                {"serialized_sequence_bytes", llama_state_seq_get_size(ctx.get(), 0)}};
+        return {{"positions", position}, {"capacity_positions", llama_n_ctx_seq(ctx.get())},
+                {"serialized_sequence_bytes", llama_state_seq_get_size(ctx.get(), seq)}};
     }
 
     void step(llama_token token) {
@@ -254,7 +277,7 @@ public:
             llama_batch_ext_clear(batch.get());
             const int length = std::min(batch_size, count - start);
             for (int i = 0; i < length; ++i) {
-                attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
+                attach(llama_batch_ext_add_token(batch.get(), seq, tokens[start + i]));
             }
             evaluate(length - 1);
         }
@@ -264,7 +287,7 @@ public:
         require(count > 0 && count <= batch_size, "invalid draft batch size");
         llama_batch_ext_clear(batch.get());
         for (int i = 0; i < count; ++i) {
-            attach(llama_batch_ext_add_token(batch.get(), 0, tokens[i]));
+            attach(llama_batch_ext_add_token(batch.get(), seq, tokens[i]));
             require(llama_batch_ext_set_output_logits(batch.get(), i, true), "could not request draft logits");
         }
         evaluate(count - 1);
@@ -280,7 +303,7 @@ public:
             const int length = std::min(batch_size, static_cast<int>(tokens.size()) - start);
             const size_t first = next;
             for (int i = 0; i < length; ++i) {
-                attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
+                attach(llama_batch_ext_add_token(batch.get(), seq, tokens[start + i]));
                 if (next < positions.size() && positions[next] == start + i + 1) {
                     require(llama_batch_ext_set_output_logits(batch.get(), i, true),
                             "could not request teacher logits");
@@ -305,7 +328,7 @@ public:
     }
 
     bool discard_after(llama_pos first_rejected) {
-        if (!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, first_rejected, -1)) {
+        if (!llama_memory_seq_rm(llama_get_memory(ctx.get()), seq, first_rejected, -1)) {
             return false;
         }
         position = first_rejected;
@@ -316,7 +339,7 @@ public:
         require(static_cast<int>(state.size()) == width, "latent width mismatch");
         llama_batch_ext_clear(batch.get());
         const llama_embd embedding{state.data(), 1, state.size()};
-        attach(llama_batch_ext_add_embd(batch.get(), 0, embedding));
+        attach(llama_batch_ext_add_embd(batch.get(), seq, embedding));
         evaluate(0);
     }
 
@@ -328,7 +351,7 @@ public:
             for (size_t index = begin; index < end; ++index) {
                 const auto & row = states[index];
                 require(static_cast<int>(row.size()) == width, "latent width mismatch");
-                attach(llama_batch_ext_add_embd(batch.get(), 0, {row.data(), 1, row.size()}));
+                attach(llama_batch_ext_add_embd(batch.get(), seq, {row.data(), 1, row.size()}));
             }
             evaluate(static_cast<int>(end - begin - 1));
         }
@@ -338,37 +361,39 @@ public:
         const int count = static_cast<int>(states.size());
         require(count > 0, "empty latent prefill batch");
         const int intermediate = count - static_cast<int>(final_batch);
-        capture_projected_hidden = false;
-        llama_set_embeddings(ctx.get(), false);
+        capture_graph_hidden = false;
+        output_embeddings = false;
         for (int start = 0; start < intermediate; start += batch_size) {
             llama_batch_ext_clear(batch.get());
             const int length = std::min(batch_size, intermediate - start);
             for (int i = 0; i < length; ++i) {
                 const auto & state = states[start + i];
                 require(static_cast<int>(state.size()) == width, "latent width mismatch");
-                attach(llama_batch_ext_add_embd(batch.get(), 0, {state.data(), 1, state.size()}));
+                attach(llama_batch_ext_add_embd(batch.get(), seq, {state.data(), 1, state.size()}));
             }
             evaluate(length - 1);
         }
-        capture_projected_hidden = use_projected_hidden && return_hidden;
-        llama_set_embeddings(ctx.get(), return_hidden && !use_projected_hidden);
+        capture_graph_hidden = use_graph_hidden && return_hidden;
+        output_embeddings = return_hidden && !use_graph_hidden;
         if (final_batch) {
             step(states.back());
         }
     }
 
     std::vector<float> hidden() {
-        if (use_projected_hidden) {
-            require(projected_hidden.size() == static_cast<size_t>(width),
-                    "backend did not expose a projected hidden state in the input embedding width");
-            return projected_hidden;
+        if (use_graph_hidden) {
+            require(graph_hidden.size() == static_cast<size_t>(width),
+                    "backend did not expose a final hidden state in the input embedding width");
+            return graph_hidden;
         }
+        require_last();
         const float * state = llama_get_embeddings_ith(ctx.get(), -1);
         require(state != nullptr, "runtime did not return a token hidden state");
         return {state, state + width};
     }
 
     std::vector<float> logits(int vocabulary) {
+        require_last();
         const float * state = llama_get_logits_ith(ctx.get(), -1);
         require(state != nullptr, "runtime did not return token logits");
         return {state, state + vocabulary};
@@ -376,6 +401,7 @@ public:
 
     llama_token sample(llama_sampler * sampler, int vocabulary, const std::vector<llama_token> & allowed,
                        int output_index = -1) {
+        require_last();
         float * logits = llama_get_logits_ith(ctx.get(), output_index);
         require(logits != nullptr, "runtime did not return logits");
         if (!allowed.empty()) {
@@ -400,17 +426,17 @@ public:
     llama_pos position = 0;
 
 private:
-    static bool read_projected_hidden(ggml_tensor * tensor, bool ask, void * data) {
-        auto & session = *static_cast<Session *>(data);
-        const bool selected = session.capture_projected_hidden &&
+    static bool read_graph_hidden(ggml_tensor * tensor, bool ask, void * data) {
+        auto & session = **static_cast<Session **>(data);
+        const bool selected = session.capture_graph_hidden &&
             std::strcmp(ggml_get_name(tensor), "result_norm") == 0 &&
             tensor->type == GGML_TYPE_F32 && tensor->ne[0] == session.width &&
             tensor->ne[1] > 0 && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
             tensor->nb[0] == sizeof(float);
         if (ask) return selected;
         if (selected) {
-            session.projected_hidden.resize(session.width);
-            ggml_backend_tensor_get(tensor, session.projected_hidden.data(),
+            session.graph_hidden.resize(session.width);
+            ggml_backend_tensor_get(tensor, session.graph_hidden.data(),
                                     (tensor->ne[1] - 1) * tensor->nb[1],
                                     session.width * sizeof(float));
         }
@@ -425,20 +451,31 @@ private:
         ++position;
     }
 
+    // Outputs of a shared context belong to the Session that evaluated last.
+    void require_last() const {
+        require(*active == this, "another sequence evaluated after this Inkling session");
+    }
+
     void evaluate(int last) {
-        if (capture_projected_hidden) projected_hidden.clear();
+        *active = this;
+        llama_set_embeddings(ctx.get(), output_embeddings);
+        if (capture_graph_hidden) graph_hidden.clear();
         require(llama_batch_ext_set_output_logits(batch.get(), last, true) &&
                     llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
                 "Inkling evaluation failed");
     }
 
-    std::unique_ptr<llama_context, decltype(&llama_free)> ctx;
+    std::shared_ptr<llama_context> ctx;
     std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch;
+    // The Session whose batch the context evaluated last.
+    std::shared_ptr<Session *> active;
     int width = 0;
     int batch_size = 0;
-    bool use_projected_hidden = false;
-    bool capture_projected_hidden = false;
-    std::vector<float> projected_hidden;
+    llama_seq_id seq = 0;
+    bool output_embeddings = false;
+    bool use_graph_hidden = false;
+    bool capture_graph_hidden = false;
+    std::vector<float> graph_hidden;
 };
 
 static float rms(const std::vector<float> & values) {

@@ -284,7 +284,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // exact from the first answer token on. Without one, they return only
     // after the local window rolls over, as in earlier bundles.
     const int request = tools.empty() ? hierarchy.request_tokens : 0;
-    Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk), threads);
+    const int coarse_limit = std::max(1, complete + (tail + budget + transition_tail) / chunk);
     PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0);
     const int instruction_start = request ? recall.request_start(request)
                                   : rolling_tail ? recall.last_instruction_start(rolling_tail) : length;
@@ -299,7 +299,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int bound = std::max(legacy_bound, chunk + rolling_tail + sink + hierarchy.prefix +
                                           static_cast<int>(header.size()) + std::max(rolling_tail, request) +
                                           4 * hierarchy.retrieval_tokens);
-    Session local(model, bound, threads, false);
+    // The coarse and local spans are two sequences of one context.
+    Session coarse(model, std::max(coarse_limit, bound), threads, true, 0, false, nullptr, nullptr, 2);
+    Session local(coarse, 1);
     const auto before_prefill = Clock::now();
     ResponsePrefix response(std::move(starts));
     int archived = archive;
