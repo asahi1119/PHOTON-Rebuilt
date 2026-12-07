@@ -91,8 +91,9 @@ def test_sidecar(source,path):
 
 
 def cmd(*args,input=None,success=True):
+    # The worker writes UTF-8 JSON, including text from synthetic models.
     p=subprocess.run([sys.executable,str(ROOT/"converter.py"),*map(str,args)],input=input,
-                     text=True,capture_output=True,timeout=45)
+                     encoding="utf-8",errors="replace",capture_output=True,timeout=45)
     assert (p.returncode==0)==success,(p.stdout,p.stderr)
     return p
 
@@ -119,6 +120,9 @@ def main():
                 input="Read this inventory note and state which package arrived.").stdout)
             assert output["mode"]=="hiergen" and output["prefill_chunks"]>1
             assert len(output["tokens"])>0
+            hierarchy=original["hierarchy"]
+            assert hierarchy["request_tokens"]==32 and hierarchy["retrieval_tokens"]==32
+            assert 0<output["request_tokens"]<=32
             cmd("convert",source,bundle,success=False)
             auto=case/"autopack"
             source_without_weights=case/"calibration-input"

@@ -662,13 +662,10 @@ public:
     int last_instruction_start(int maximum) const {
         const int end = static_cast<int>(prompt.size());
         const int lower = std::max(0,end-maximum);
-        const auto user = marker("<|message_user|>");
-        const auto stop = marker("<|end_message|>");
-        const auto last_user = std::find(prompt.rbegin(),prompt.rend(),user);
-        if (last_user == prompt.rend()) return end;
-        const int user_start = static_cast<int>(last_user.base()-prompt.begin())-1;
-        const auto user_end = std::find(prompt.begin()+user_start,prompt.end(),stop);
-        const int content_end = static_cast<int>(user_end-prompt.begin());
+        const auto turn = user_turn();
+        if (turn.header < 0) return end;
+        const int user_start = turn.header;
+        const int content_end = turn.end;
         int newest_text = content_end;
         while (newest_text > user_start+1 &&
                piece(prompt[newest_text-1]).find_first_not_of(" \t\r\n") == std::string::npos) {
@@ -683,17 +680,43 @@ public:
         return std::max(lower,user_start);
     }
 
+    // The newest complete lines of the request, through the reply header,
+    // stay exact in the local window. Pooled latents cannot carry the exact
+    // question, and a token tail of fixed length cuts it at an arbitrary point.
+    int request_start(int maximum) const {
+        const int end = static_cast<int>(prompt.size());
+        if (maximum <= 0) return end;
+        const int lower = std::max(0, end - maximum);
+        const auto turn = user_turn();
+        if (turn.header >= lower) return turn.header;
+        const int first = turn.header >= 0 ? std::max(lower, turn.begin) : std::max(lower, 1);
+        const int content_end = turn.header >= 0 ? turn.end : end;
+        for (int i = first; i < content_end; ++i) {
+            if (i == turn.begin || llama_vocab_is_control(vocab, prompt[i - 1]) ||
+                piece(prompt[i - 1]).find('\n') != std::string::npos) {
+                return i;
+            }
+        }
+        // A single request line longer than the budget keeps its newest part.
+        return lower;
+    }
+
+    // The user header of a request whose start has been archived.
+    std::vector<llama_token> request_header(int start) const {
+        const auto turn = user_turn();
+        if (turn.header < 0 || start < turn.begin) return {};
+        return {prompt.begin() + turn.header, prompt.begin() + turn.begin};
+    }
+
     // Record-oriented input needs the label and the value, which can be
     // separated by more than half a window. Score complete lines against the
     // final user paragraph and allow multiple records within a finite budget.
     std::vector<llama_token> retrieve_records(int old_end) {
         if (!limit || old_end <= 0) return {};
-        const auto user = marker("<|message_user|>");
-        const auto end_message = marker("<|end_message|>");
-        const auto user_begin = std::find(prompt.rbegin(), prompt.rend(), user);
-        if (user_begin == prompt.rend()) return retrieve_diverse(old_end);
-        const int begin = static_cast<int>(user_begin.base() - prompt.begin());
-        const int end = static_cast<int>(std::find(prompt.begin() + begin, prompt.end(), end_message) - prompt.begin());
+        const auto turn = user_turn();
+        if (turn.header < 0) return retrieve_diverse(old_end);
+        const int begin = turn.begin;
+        const int end = turn.end;
         const int cutoff = std::min(old_end, end);
         if (cutoff <= begin) return retrieve_diverse(old_end);
         if (record_prompt_end != end) build_records(begin, end);
@@ -788,6 +811,51 @@ private:
         llama_token token;
         return llama_tokenize(vocab, text.data(), text.size(), &token, 1, false, true) == 1
             ? token : LLAMA_TOKEN_NULL;
+    }
+
+    struct UserTurn {
+        int header = -1;  // first token of the newest user header
+        int begin = -1;   // first content token
+        int end = -1;     // end-of-turn marker, or the prompt end
+    };
+
+    // Inkling opens a turn with one role token. ChatML (Qwen), Llama 3 and
+    // Gemma open it with a control token followed by the role name.
+    UserTurn user_turn() const {
+        const int length = static_cast<int>(prompt.size());
+        const auto finish = [&](int header, int begin, llama_token stop) {
+            const auto last = std::find(prompt.begin() + begin, prompt.end(), stop);
+            return UserTurn{header, begin, static_cast<int>(last - prompt.begin())};
+        };
+        if (const auto user = marker("<|message_user|>"); user != LLAMA_TOKEN_NULL) {
+            const auto found = std::find(prompt.rbegin(), prompt.rend(), user);
+            if (found != prompt.rend()) {
+                const int header = static_cast<int>(found.base() - prompt.begin()) - 1;
+                return finish(header, header + 1, marker("<|end_message|>"));
+            }
+        }
+        static constexpr std::array<std::pair<std::string_view, std::string_view>, 3> formats{{
+            {"<|im_start|>", "<|im_end|>"},
+            {"<|start_header_id|>", "<|eot_id|>"},
+            {"<start_of_turn>", "<end_of_turn>"},
+        }};
+        for (const auto & [open, close] : formats) {
+            const auto start = marker(open);
+            const auto stop = marker(close);
+            if (start == LLAMA_TOKEN_NULL || stop == LLAMA_TOKEN_NULL) continue;
+            for (int i = length - 2; i >= 0; --i) {
+                if (prompt[i] != start || piece(prompt[i + 1]) != "user") continue;
+                // Skip the header terminator, such as <|end_header_id|> or a newline.
+                int begin = i + 2;
+                while (begin < length && begin < i + 4 && prompt[begin] != stop &&
+                       (llama_vocab_is_control(vocab, prompt[begin]) ||
+                        piece(prompt[begin]).find_first_not_of(" \t\r\n") == std::string::npos)) {
+                    ++begin;
+                }
+                return finish(i, begin, stop);
+            }
+        }
+        return {};
     }
 
     double record_score(uint32_t terms) const {

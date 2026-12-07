@@ -122,6 +122,9 @@ def chat_command(argv):
     parser.add_argument("--prompt")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     args=parser.parse_args(argv)
+    # A pipe on Windows uses the ANSI code page, which cannot print U+FFFD
+    # from an incomplete UTF-8 piece. Replace such characters instead of exiting.
+    sys.stdout.reconfigure(errors="replace")
     config=resolve(args.bundle,args.bundle_cache)
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render)

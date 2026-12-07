@@ -29,9 +29,11 @@ public:
         retrieval_tokens = description.value("retrieval_tokens", 0);
         tool_context_tokens = description.value("tool_context_tokens", 0);
         active_turn_tokens = description.value("active_turn_tokens", 0);
+        request_tokens = description.value("request_tokens", 0);
         require(retrieval_tokens >= 0 && retrieval_tokens <= 64 &&
                     tool_context_tokens >= 0 && tool_context_tokens <= 768 &&
-                    active_turn_tokens >= 0 && active_turn_tokens <= 512,
+                    active_turn_tokens >= 0 && active_turn_tokens <= 512 &&
+                    request_tokens >= 0 && request_tokens <= 256,
                 "invalid bounded PHOTON context support");
         if (prompt_tail != 0) {
             require(prompt_tail >= 1 && prompt_tail < chunk && uint_value("photon.prompt_tail_tokens") == static_cast<uint32_t>(prompt_tail),
@@ -135,6 +137,7 @@ public:
     int retrieval_tokens = 0;
     int tool_context_tokens = 0;
     int active_turn_tokens = 0;
+    int request_tokens = 0;
 
 private:
     static std::vector<float> multiply(const std::vector<float> & matrix, const std::vector<float> & input) {
@@ -277,34 +280,53 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // Its first archived block then has the same alignment as a fresh prefill.
     const int transition_tail = complete == 0 && tail + budget >= chunk ? hierarchy.prompt_tail : 0;
     const int rolling_tail = tools.empty() ? hierarchy.prompt_tail : 0;
+    // With a request budget, the newest request lines and the reply header stay
+    // exact from the first answer token on. Without one, they return only
+    // after the local window rolls over, as in earlier bundles.
+    const int request = tools.empty() ? hierarchy.request_tokens : 0;
     Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk), threads);
+    PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0);
+    const int instruction_start = request ? recall.request_start(request)
+                                  : rolling_tail ? recall.last_instruction_start(rolling_tail) : length;
+    // Records copied from an archived request are framed as that user turn.
+    const auto header = request ? recall.request_header(instruction_start) : std::vector<llama_token>{};
     const int legacy_bound = chunk + hierarchy.prefix + hierarchy.retrieval_tokens
                              + hierarchy.tool_context_tokens + hierarchy.active_turn_tokens;
-    const int bound = std::max(legacy_bound, chunk + rolling_tail + hierarchy.prefix +
-                                          rolling_tail + 4 * hierarchy.retrieval_tokens);
+    // The model's attention sink forms on the first position. An untrained
+    // latent there disturbs every later exact token, so the request mode keeps
+    // the prompt's first token ahead of the latents.
+    const int sink = request && instruction_start > 0 ? 1 : 0;
+    const int bound = std::max(legacy_bound, chunk + rolling_tail + sink + hierarchy.prefix +
+                                          static_cast<int>(header.size()) + std::max(rolling_tail, request) +
+                                          4 * hierarchy.retrieval_tokens);
     Session local(model, bound, threads, false);
     const auto before_prefill = Clock::now();
     ResponsePrefix response(std::move(starts));
-    PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0);
-    const int instruction_start = rolling_tail ? recall.last_instruction_start(rolling_tail) : length;
     int archived = archive;
     int copied = 0;
-    const auto apply_parent = [&](bool rollover) {
+    // Each batch reads every weight once, so exact tokens go in one batch.
+    std::vector<llama_token> window;
+    const auto apply_parent = [&](bool rollover, const std::vector<llama_token> & recent) {
         local.reset();
         if (!tools.empty()) {
             local.append(tools.data(), tools.size());
         }
-        local.prefill_latents(hierarchy.condition(coarse.hidden()), true, false);
-        if (!turn.prefix.empty()) {
-            local.append(turn.prefix.data(), turn.prefix.size());
+        if (sink) {
+            local.append(prompt.data(), sink);
         }
-        const int search_end = rollover ? std::min(archived,instruction_start) : archived;
+        local.prefill_latents(hierarchy.condition(coarse.hidden()), false, false);
+        const bool keep_request = rollover || request > 0;
+        const int search_end = keep_request ? std::min(archived,instruction_start) : archived;
         const auto recovered = recall.retrieve_records(search_end);
-        if (!recovered.empty()) {
-            local.append(recovered.data(), recovered.size());
+        window.assign(turn.prefix.begin(), turn.prefix.end());
+        window.insert(window.end(), header.begin(), header.end());
+        window.insert(window.end(), recovered.begin(), recovered.end());
+        if (keep_request && archived > instruction_start) {
+            window.insert(window.end(), prompt.begin() + instruction_start, prompt.begin() + archived);
         }
-        if (rollover && archived > instruction_start) {
-            local.append(prompt.data() + instruction_start, archived - instruction_start);
+        window.insert(window.end(), recent.begin(), recent.end());
+        if (!window.empty()) {
+            local.append(window.data(), static_cast<int>(window.size()));
         }
         copied = std::max(copied, static_cast<int>(recovered.size()));
     };
@@ -320,14 +342,13 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             latents.clear();
         }
     }
-    if (complete > 0) {
-        apply_parent(false);
-    }
     // The first chunk has no preceding context. It starts directly from the
     // original token embeddings. Later chunks receive only P(prefix) and
     // their own tokens, including during generation.
     std::vector<llama_token> current(prompt.begin() + archive, prompt.end());
-    if (!current.empty()) {
+    if (complete > 0) {
+        apply_parent(false, current);
+    } else if (!current.empty()) {
         local.append(current.data(), current.size());
     }
     local.synchronize();
@@ -372,10 +393,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             coarse.step(hierarchy.summarize(weights, current.data(), consumed));
             current.erase(current.begin(), current.begin() + consumed);
             archived = std::min(length, archived + consumed);
-            apply_parent(true);
-            if (!current.empty()) {
-                local.append(current.data(), static_cast<int>(current.size()));
-            }
+            apply_parent(true, current);
         } else {
             local.step(token);
         }
@@ -390,7 +408,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             {"total_seconds", std::chrono::duration<double>(Clock::now() - started).count()},
             {"global_positions", coarse.position}, {"max_local_positions", local_peak},
             {"copied_archive_tokens", copied}, {"tool_context_tokens", tools.size()},
-            {"active_turn_tokens", turn.prefix.size()}};
+            {"active_turn_tokens", turn.prefix.size()},
+            {"request_tokens", request ? length - instruction_start : 0},
+            {"restored_ranges", recall.restored()}};
     if (teacher) result["teacher_nll"] = teacher_nll;
     return result;
 }

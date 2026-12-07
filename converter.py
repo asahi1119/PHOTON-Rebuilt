@@ -225,12 +225,17 @@ def convert_source(args,source_path,layout):
                              and get(reader,"general.architecture")=="inkling2_photon")
         finally:
             del reader  # Windows cannot remove a calibration file while it is mapped.
-        retrieval=args.retrieval_tokens if args.retrieval_tokens is not None else 0 if calibration else 32
+        # Pooled latents cannot carry exact values or the wording of the question.
+        # Keep the newest request lines exact and copy matching records back.
+        retrieval=args.retrieval_tokens if args.retrieval_tokens is not None else 32
+        request=args.request_tokens if args.request_tokens is not None else 0 if inkling_profile else 32
         hierarchy={k:v for k,v in info.items() if k!="rank"}
         hierarchy.update(weights=str(sidecar),retrieval_tokens=retrieval,
                          tool_context_tokens=768 if inkling_profile else 0,
                          active_turn_tokens=384 if inkling_profile else 0,
                          weights_sha256=digest(sidecar))
+        if request:
+            hierarchy["request_tokens"]=request
         manifest={"format":PORTABLE,"source":parity["source"],"hierarchy":hierarchy,
                   "compatibility":{k:v for k,v in parity.items() if k!="source"}}
         if calibration:manifest["calibration"]=calibration
@@ -310,6 +315,8 @@ def main():
     make.add_argument("--sidecar",type=Path)
     make.add_argument("--sidecar-dir",type=Path,action="append",default=[])
     make.add_argument("--retrieval-tokens",type=int,choices=range(65),metavar="0–64")
+    make.add_argument("--request-tokens",type=int,choices=range(257),metavar="0–256",
+                      help="newest request tokens kept exact in the local window")
     make.add_argument("--train",type=Path)
     make.add_argument("--validation",type=Path)
     make.add_argument("--chunk",type=int,default=64)
