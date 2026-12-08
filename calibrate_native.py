@@ -51,8 +51,8 @@ def train(args, source, source_sha, output):
             "converter_gate": np.full((prefix, width), gain, dtype=np.float32),
         }
 
-    if args.calibration_device not in {"cpu", "cuda"}:
-        raise ValueError("native calibration device must be cpu or cuda")
+    if args.calibration_device not in {"cpu", "cuda", "gpu"}:
+        raise ValueError("native calibration device must be cpu, cuda or gpu")
     env = os.environ.copy()
     if args.calibration_device == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""

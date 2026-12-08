@@ -15,9 +15,13 @@ def main():
     layout.add_argument("--engine",type=Path,help="ShinoEngine directory")
     parser.add_argument("--llama-lib",type=Path,help="Directory containing the llama.cpp shared libraries")
     parser.add_argument("--cuda-lib",type=Path,help="Optional CUDA library directory")
+    parser.add_argument("--vulkan",action="store_true",
+                        help="Windows: also build llama.cpp's Vulkan backend for --device gpu")
     native_name="photon-core.exe" if os.name=="nt" else "photon-core"
     parser.add_argument("--output",type=Path,default=ROOT/".build"/native_name)
     args=parser.parse_args()
+    if args.vulkan and os.name!="nt":
+        parser.error("--vulkan applies to the Windows CMake build")
     if args.llama_source is not None:
         headers=args.llama_source.resolve()
         library=args.llama_lib or headers/"build/bin"
@@ -36,12 +40,20 @@ def main():
             parser.error("the Windows build uses the llama.cpp source via CMake")
         if binary.suffix.lower()!=".exe":
             parser.error("Windows output must be an .exe file")
-        build_dir=ROOT/".build/windows"
+        # The Vulkan build needs the Vulkan headers, loader and glslc, and
+        # the program then needs the GPU driver's vulkan-1.dll to start.
+        build_dir=ROOT/(".build/windows-vulkan" if args.vulkan else ".build/windows")
         generator=os.environ.get("CMAKE_GENERATOR", "")
         platform=["-A","x64"] if not generator or generator.startswith("Visual Studio ") else []
+        vulkan=[]
+        if args.vulkan and "VULKAN_SDK" not in os.environ and (glslc:=shutil.which("glslc")):
+            # Without the LunarG SDK, use the toolchain prefix that provides
+            # glslc, such as MSYS2 UCRT64 with its vulkan-devel and shaderc packages.
+            vulkan=[f"-DCMAKE_PREFIX_PATH={Path(glslc).resolve().parent.parent}"]
         subprocess.run([
             "cmake","-S",str(ROOT),"-B",str(build_dir),*platform,
             "-DCMAKE_BUILD_TYPE=Release","-DBUILD_SHARED_LIBS=OFF","-DGGML_CUDA=OFF",
+            f"-DGGML_VULKAN={'ON' if args.vulkan else 'OFF'}",*vulkan,
             f"-DSHINO_LLAMA_SOURCE={headers}",f"-DSHINO_WORKER_DIR={build_dir}",
             "-DSHINO_WORKER_NAME=photon-core",
         ],check=True)

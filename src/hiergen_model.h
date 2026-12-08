@@ -30,10 +30,12 @@ public:
         tool_context_tokens = description.value("tool_context_tokens", 0);
         active_turn_tokens = description.value("active_turn_tokens", 0);
         request_tokens = description.value("request_tokens", 0);
+        exact_tokens = description.value("exact_tokens", 0);
         require(retrieval_tokens >= 0 && retrieval_tokens <= 64 &&
                     tool_context_tokens >= 0 && tool_context_tokens <= 768 &&
                     active_turn_tokens >= 0 && active_turn_tokens <= 512 &&
-                    request_tokens >= 0 && request_tokens <= 256,
+                    request_tokens >= 0 && request_tokens <= 256 &&
+                    (exact_tokens == 0 || (exact_tokens >= 256 && exact_tokens <= 1 << 20)),
                 "invalid bounded PHOTON context support");
         if (prompt_tail != 0) {
             require(prompt_tail >= 1 && prompt_tail < chunk && uint_value("photon.prompt_tail_tokens") == static_cast<uint32_t>(prompt_tail),
@@ -138,6 +140,9 @@ public:
     int tool_context_tokens = 0;
     int active_turn_tokens = 0;
     int request_tokens = 0;
+    // Prompts up to this many tokens are read in full. Longer ones keep this
+    // many of their own tokens exact in the local window. 0 disables both.
+    int exact_tokens = 0;
 
 private:
     static std::vector<float> multiply(const std::vector<float> & matrix, const std::vector<float> & input) {
@@ -261,7 +266,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     const std::vector<llama_token> & prompt, int budget, int threads,
                     llama_sampler * sampler, const TextBoundary & boundary,
                     const TokenObserver & observe, ResponseStarts starts,
-                    const std::vector<llama_token> * teacher = nullptr) {
+                    const std::vector<llama_token> * teacher = nullptr, int exact = 0,
+                    LineRanker * selector = nullptr, double selector_share = -1) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -286,19 +292,30 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int request = tools.empty() ? hierarchy.request_tokens : 0;
     const int coarse_limit = std::max(1, complete + (tail + budget + transition_tail) / chunk);
     PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0);
+    recall.selector_share = selector_share;
     const int instruction_start = request ? recall.request_start(request)
                                   : rolling_tail ? recall.last_instruction_start(rolling_tail) : length;
+    // With an exact budget, the local window keeps that many of the prompt's
+    // own tokens (PromptRecall::extract), including the framing of each turn.
+    // Generated text then stays exact until the window is full, rather than
+    // for one chunk. The latents carry little of the archived content.
+    const bool keep_lines = exact > 0 && tools.empty();
     // Records copied from an archived request are framed as that user turn.
-    const auto header = request ? recall.request_header(instruction_start) : std::vector<llama_token>{};
+    const auto header = request && !keep_lines ? recall.request_header(instruction_start) : std::vector<llama_token>{};
     const int legacy_bound = chunk + hierarchy.prefix + hierarchy.retrieval_tokens
                              + hierarchy.tool_context_tokens + hierarchy.active_turn_tokens;
     // The model's attention sink forms on the first position. An untrained
     // latent there disturbs every later exact token, so the request mode keeps
     // the prompt's first token ahead of the latents.
-    const int sink = request && instruction_start > 0 ? 1 : 0;
-    const int bound = std::max(legacy_bound, chunk + rolling_tail + sink + hierarchy.prefix +
+    const int sink = (request || keep_lines) && instruction_start > 0 ? 1 : 0;
+    const int threshold_tail = chunk + rolling_tail;
+    const int room = keep_lines ? std::max(threshold_tail, std::min(budget, exact / 4)) : 0;
+    const int bound = std::max({legacy_bound, chunk + rolling_tail + sink + hierarchy.prefix +
                                           static_cast<int>(header.size()) + std::max(rolling_tail, request) +
-                                          4 * hierarchy.retrieval_tokens);
+                                          4 * hierarchy.retrieval_tokens,
+                                keep_lines ? sink + hierarchy.prefix + exact + room : 0});
+    // The question terms that rank archived lines: the request's last lines.
+    const int query_begin = keep_lines ? recall.request_start(64) : length;
     // The coarse and local spans are two sequences of one context.
     Session coarse(model, std::max(coarse_limit, bound), threads, true, 0, false, nullptr, nullptr, 2);
     Session local(coarse, 1);
@@ -319,14 +336,32 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         local.prefill_latents(hierarchy.condition(coarse.hidden()), false, false);
         const bool keep_request = rollover || request > 0;
         const int search_end = keep_request ? std::min(archived,instruction_start) : archived;
-        const auto recovered = recall.retrieve_records(search_end);
+        const int requested = keep_request ? std::max(0, archived - instruction_start) : 0;
+        const auto recovered = keep_lines
+            ? recall.extract(sink, search_end, std::max(0, exact - static_cast<int>(turn.prefix.size()) - requested -
+                                                              static_cast<int>(recent.size())), query_begin, selector)
+            : recall.retrieve_records(search_end);
         window.assign(turn.prefix.begin(), turn.prefix.end());
         window.insert(window.end(), header.begin(), header.end());
         window.insert(window.end(), recovered.begin(), recovered.end());
+        // A question written before the document, again at the end of the
+        // request while that is in the window, else after the kept lines.
+        const auto & echo = recall.echo_tokens;
+        const int echo_at = keep_lines && !echo.empty() ? recall.echo_at - archived : -1;
+        const bool echo_last = echo_at >= 0 && echo_at <= static_cast<int>(recent.size());
+        if (keep_lines && !echo_last) {
+            window.insert(window.end(), echo.begin(), echo.end());
+        }
         if (keep_request && archived > instruction_start) {
             window.insert(window.end(), prompt.begin() + instruction_start, prompt.begin() + archived);
         }
-        window.insert(window.end(), recent.begin(), recent.end());
+        if (echo_last) {
+            window.insert(window.end(), recent.begin(), recent.begin() + echo_at);
+            window.insert(window.end(), echo.begin(), echo.end());
+            window.insert(window.end(), recent.begin() + echo_at, recent.end());
+        } else {
+            window.insert(window.end(), recent.begin(), recent.end());
+        }
         if (!window.empty()) {
             local.append(window.data(), static_cast<int>(window.size()));
         }
@@ -390,9 +425,15 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         current.push_back(token);
         const bool first_transition = coarse.position == 0;
         const int threshold = chunk + (first_transition ? 0 : rolling_tail);
-        if (static_cast<int>(current.size()) == threshold) {
-            const int consumed = first_transition ? chunk - transition_tail : chunk;
-            coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+        const int pending = static_cast<int>(current.size());
+        // With an exact budget the window rolls over only when it is full,
+        // and then archives whole chunks, keeping the newest rolling tail.
+        if (keep_lines ? local.position + 1 > bound && pending >= threshold : pending == threshold) {
+            const int consumed = first_transition ? chunk - transition_tail
+                                 : keep_lines ? (pending - rolling_tail) / chunk * chunk : chunk;
+            for (int at = 0; at < consumed; at += chunk) {
+                coarse.step(hierarchy.summarize(weights, current.data() + at, std::min(chunk, consumed - at)));
+            }
             current.erase(current.begin(), current.begin() + consumed);
             archived = std::min(length, archived + consumed);
             apply_parent(true, current);
@@ -412,6 +453,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             {"copied_archive_tokens", copied}, {"tool_context_tokens", tools.size()},
             {"active_turn_tokens", turn.prefix.size()},
             {"request_tokens", request ? length - instruction_start : 0},
+            {"exact_tokens", keep_lines ? exact : 0},
             {"restored_ranges", recall.restored()}};
     if (teacher) result["teacher_nll"] = teacher_nll;
     return result;

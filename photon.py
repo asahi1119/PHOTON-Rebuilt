@@ -115,10 +115,15 @@ def chat_command(argv):
                                    description="Start a Shino Engine session with a .photon model.")
     parser.add_argument("bundle",type=Path)
     parser.add_argument("--worker",type=Path,default=DEFAULT_WORKER)
-    parser.add_argument("--device",choices=("cpu","cuda"),default="cpu")
+    parser.add_argument("--device",choices=("cpu","cuda","gpu"),default="cpu")
     parser.add_argument("--threads",type=int,default=4)
     parser.add_argument("--max-tokens",type=int,default=256)
     parser.add_argument("--context",type=int,default=65536)
+    parser.add_argument("--exact-tokens",type=int,
+                        help="prompts up to this many tokens are read in full, and longer ones keep this many "
+                             "of their own tokens (default: 8192 on a GPU, 1024 on the CPU, 0 turns it off)")
+    parser.add_argument("--selector",type=Path,
+                        help="Qwen3-Embedding GGUF that ranks lines of a long prompt by meaning for the exact window")
     parser.add_argument("--prompt")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     args=parser.parse_args(argv)
@@ -126,6 +131,15 @@ def chat_command(argv):
     # from an incomplete UTF-8 piece. Replace such characters instead of exiting.
     sys.stdout.reconfigure(errors="replace")
     config=resolve(args.bundle,args.bundle_cache)
+    exact=args.exact_tokens if args.exact_tokens is not None else (1024 if args.device=="cpu" else 8192)
+    if exact and not 256<=exact<=1<<20:
+        parser.error("--exact-tokens must be 0 or between 256 and 1048576")
+    if args.selector is not None and not args.selector.is_file():
+        parser.error(f"selector model not found: {args.selector}")
+    if "hierarchy" in config:
+        config["hierarchy"]["exact_tokens"]=exact
+        if args.selector is not None:
+            config["hierarchy"]["selector"]=str(args.selector.resolve())
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render)
     return 0
@@ -143,7 +157,7 @@ def main():
     parser.add_argument("--worker",type=Path,default=DEFAULT_WORKER)
     parser.add_argument("--output-dir",type=Path,default=Path(".photon"))
     parser.add_argument("--sidecar",type=Path)
-    parser.add_argument("--calibration-device",choices=("cpu","cuda"),default="cpu")
+    parser.add_argument("--calibration-device",choices=("cpu","cuda","gpu"),default="cpu")
     parser.add_argument("--calibration-backend",choices=("auto","torch","native"),default="auto")
     parser.add_argument("-o","--output",type=Path,help="Path for the resulting .photon file")
     args=parser.parse_args()

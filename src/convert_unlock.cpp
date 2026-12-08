@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <regex>
 
@@ -178,6 +179,8 @@ private:
 
 using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
 
+// `cuda` selects GPU offload: the first CUDA device, or else the first other
+// GPU backend device (Vulkan on Windows builds made with build.py --vulkan).
 static Model load_model(const fs::path & path, bool cuda, int gpu_layers = -1) {
     auto params = llama_model_default_params();
     ggml_backend_dev_t devices[] = {nullptr, nullptr};
@@ -189,7 +192,11 @@ static Model load_model(const fs::path & path, bool cuda, int gpu_layers = -1) {
                 break;
             }
         }
-        require(devices[0] && llama_supports_gpu_offload(), "PHOTON requires a visible CUDA GPU");
+        for (size_t i = 0; !devices[0] && i < ggml_backend_dev_count(); ++i) {
+            const auto device = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU) devices[0] = device;
+        }
+        require(devices[0] && llama_supports_gpu_offload(), "PHOTON requires a visible CUDA or Vulkan GPU");
     }
     params.devices = devices;
     params.n_gpu_layers = cuda ? gpu_layers : 0;
@@ -332,6 +339,25 @@ public:
             return false;
         }
         position = first_rejected;
+        return true;
+    }
+
+    // The attention keys and values and the recurrent state of this
+    // sequence, in host memory, to resume a later prompt with the same start.
+    std::vector<uint8_t> save_state() const {
+        std::vector<uint8_t> data(llama_state_seq_get_size(ctx.get(), seq));
+        require(llama_state_seq_get_data(ctx.get(), data.data(), data.size(), seq) == data.size(),
+                "could not save the Inkling state");
+        return data;
+    }
+
+    // The sequence must be empty. On failure it is cleared again.
+    bool load_state(const std::vector<uint8_t> & data, llama_pos positions) {
+        if (!llama_state_seq_set_data(ctx.get(), data.data(), data.size(), seq)) {
+            reset();
+            return false;
+        }
+        position = positions;
         return true;
     }
 
@@ -525,8 +551,355 @@ static std::string detokenize(const llama_vocab * vocab, const std::vector<llama
 // A compact side channel for information that pooling into a latent can erase.
 // Keep only query-term IDs per input position, and copy a bounded span of
 // original token IDs back into the decoder when it has left the exact window.
+// Whether a paragraph reads as a question or a request: a question mark, or a
+// request or question word in Japanese, Chinese or English.
+static bool asks(const std::string & paragraph) {
+    static const std::array<std::string_view, 41> marks{
+        "?", "？", "ください", "教えて", "何", "どこ", "いつ", "誰", "なぜ", "どう", "どの", "どれ", "要約", "まとめ",
+        "答え", "説明", "翻訳", "吗", "什么", "哪", "为什么", "怎么", "谁", "多少", "请", "总结", "翻译", "解释", "列出",
+        "what", "who", "which", "summar", "explain", "answer", "please", "translate", "rewrite", "describe", "tell me",
+        "give me"};
+    std::string lower(paragraph);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (std::any_of(marks.begin(), marks.end(), [&](std::string_view mark) { return lower.find(mark) != std::string::npos; })) {
+        return true;
+    }
+    // A Japanese request in the te-form or the imperative: "訳して。", "選んで".
+    static const std::array<std::string_view, 9> closing{"。", "．", ".", "!", "！", "」", " ", "\n", "\r"};
+    for (bool trimmed = true; trimmed && !lower.empty();) {
+        trimmed = false;
+        for (const auto mark : closing) {
+            if (lower.size() >= mark.size() && lower.compare(lower.size() - mark.size(), mark.size(), mark) == 0) {
+                lower.resize(lower.size() - mark.size());
+                trimmed = true;
+            }
+        }
+    }
+    static const std::array<std::string_view, 6> endings{"て", "んで", "なさい", "しろ", "せよ", "下さい"};
+    return std::any_of(endings.begin(), endings.end(), [&](std::string_view ending) {
+        return lower.size() >= ending.size() && lower.compare(lower.size() - ending.size(), ending.size(), ending) == 0;
+    });
+}
+
+// Ranks archived lines by closeness in meaning to a question, so a question
+// that names something in other words still finds its line.
+class LineRanker {
+public:
+    virtual ~LineRanker() = default;
+    // One similarity per text; larger is closer.
+    virtual std::vector<float> scores(const std::string & query, const std::vector<std::string> & texts) = 0;
+    // Part of the extract budget that the ranking fills first.
+    virtual double share() const = 0;
+};
+
+// An embedding model (Qwen3-Embedding: last-token pooling, <|endoftext|>
+// appended, instructed query).
+class Selector : public LineRanker {
+public:
+    // 3/8 kept the answer line of 47 of 48 reworded questions at 2,048 tokens
+    // and all 48 in 1,000-line documents at 8,192; 1/4 kept 45 and 46.
+    double share() const override { return 0.375; }
+
+    // The model is loaded for each ranking and freed after it, so it holds no
+    // GPU memory while the main model reads: on a 12 GB card a resident
+    // selector pushed a 4,096-token window out to shared memory.
+    Selector(const fs::path & path, bool gpu) : path(path), gpu(gpu) {
+        QuietLog quiet;
+        auto params = llama_model_default_params();
+        params.vocab_only = true;
+        Model vocabulary(llama_model_load_from_file(path.u8string().c_str(), params), llama_model_free);
+        require(bool(vocabulary), "could not load the PHOTON selector");
+        require(tokens(vocabulary.get(), "<|endoftext|>", true).size() == 1,
+                "the PHOTON selector is not a Qwen3 embedding model");
+    }
+
+    // Cosine similarity of each text to the query. Vectors are kept by text,
+    // so another question about the same document embeds only the question.
+    std::vector<float> scores(const std::string & query, const std::vector<std::string> & texts) override {
+        const std::string instructed = "Instruct: Given a question, retrieve the passage that answers it\nQuery:" + query;
+        // A long session reads many documents; start over rather than grow without bound.
+        if (vectors.size() + texts.size() + 1 > max_vectors) vectors.clear();
+        std::vector<const std::string *> missing;
+        std::unordered_set<std::string> queued;
+        if (!vectors.count(instructed) && queued.insert(instructed).second) missing.push_back(&instructed);
+        for (const auto & text : texts) {
+            if (!vectors.count(text) && queued.insert(text).second) missing.push_back(&text);
+        }
+        if (!missing.empty()) embed(missing);
+        const auto & question = vectors.at(instructed);
+        std::vector<float> result;
+        for (const auto & text : texts) {
+            const auto & vector = vectors.at(text);
+            result.push_back(std::inner_product(question.begin(), question.end(), vector.begin(), 0.0f));
+        }
+        return result;
+    }
+
+private:
+    // The embedding model's tokenizer warns about one of its tokens on every
+    // load. Only errors pass while it loads.
+    struct QuietLog {
+        ggml_log_callback callback = nullptr;
+        void * data = nullptr;
+        QuietLog() {
+            llama_log_get(&callback, &data);
+            llama_log_set([](ggml_log_level level, const char * text, void * user) {
+                const auto * self = static_cast<const QuietLog *>(user);
+                if (level == GGML_LOG_LEVEL_ERROR && self->callback) self->callback(level, text, self->data);
+            }, this);
+        }
+        ~QuietLog() { llama_log_set(callback, data); }
+        QuietLog(const QuietLog &) = delete;
+        QuietLog & operator=(const QuietLog &) = delete;
+    };
+
+    void embed(const std::vector<const std::string *> & texts) {
+        QuietLog quiet;
+        const auto model = load_model(path, gpu);
+        auto params = llama_context_default_params();
+        params.n_ctx = params.n_batch = params.n_ubatch = batch_tokens;
+        params.n_seq_max = sequences;
+        params.kv_unified = true;
+        params.embeddings = true;
+        params.pooling_type = LLAMA_POOLING_TYPE_LAST;
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), params), llama_free);
+        require(bool(ctx), "could not allocate the PHOTON selector context");
+        std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(llama_batch_ext_init(ctx.get()),
+                                                                                 llama_batch_ext_free);
+        require(bool(batch), "could not allocate the PHOTON selector batch");
+        const auto end = tokens(model.get(), "<|endoftext|>", true);
+        std::vector<std::vector<llama_token>> inputs;
+        for (const auto * text : texts) {
+            auto ids = tokens(model.get(), *text, false);
+            if (ids.size() > 255) ids.resize(255);
+            ids.push_back(end.front());
+            inputs.push_back(std::move(ids));
+        }
+        const int width = llama_model_n_embd(model.get());
+        for (size_t first = 0; first < inputs.size();) {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            llama_batch_ext_clear(batch.get());
+            size_t last = first;
+            int used = 0;
+            while (last < inputs.size() && static_cast<int>(last - first) < sequences &&
+                   used + static_cast<int>(inputs[last].size()) <= batch_tokens) {
+                const auto & ids = inputs[last];
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    const int index = llama_batch_ext_add_token(batch.get(), static_cast<llama_seq_id>(last - first), ids[i]);
+                    const std::array<llama_pos, 4> positions{static_cast<llama_pos>(i), static_cast<llama_pos>(i),
+                                                             static_cast<llama_pos>(i), 0};
+                    // An embeddings context outputs every token anyway, and warns
+                    // on each batch whose tokens are not all marked.
+                    require(index >= 0 && llama_batch_ext_set_pos(batch.get(), index, positions.data()) &&
+                                llama_batch_ext_set_output_embd(batch.get(), index, true),
+                            "could not fill the PHOTON selector batch");
+                }
+                used += static_cast<int>(ids.size());
+                ++last;
+            }
+            require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
+                    "PHOTON selector evaluation failed");
+            for (size_t s = first; s < last; ++s) {
+                const float * row = llama_get_embeddings_seq(ctx.get(), static_cast<llama_seq_id>(s - first));
+                require(row != nullptr, "PHOTON selector has no pooled embedding");
+                double norm = 0;
+                for (int j = 0; j < width; ++j) norm += double(row[j]) * row[j];
+                norm = std::sqrt(std::max(norm, 1e-12));
+                auto & vector = vectors[*texts[s]];
+                vector.resize(width);
+                for (int j = 0; j < width; ++j) vector[j] = static_cast<float>(row[j] / norm);
+            }
+            first = last;
+        }
+    }
+
+    static std::vector<llama_token> tokens(const llama_model * model, const std::string & text, bool special) {
+        const auto * vocab = llama_model_get_vocab(model);
+        const int count = -llama_tokenize(vocab, text.data(), text.size(), nullptr, 0, false, special);
+        std::vector<llama_token> ids(std::max(count, 0));
+        require(count <= 0 || llama_tokenize(vocab, text.data(), text.size(), ids.data(), count, false, special) == count,
+                "could not tokenize for the PHOTON selector");
+        return ids;
+    }
+
+    static constexpr int batch_tokens = 2048;
+    static constexpr int sequences = 128;
+    static constexpr size_t max_vectors = 20000;  // about 80 MB of 1,024-wide vectors
+    fs::path path;
+    bool gpu;
+    std::unordered_map<std::string, std::vector<float>> vectors;
+};
+
+// The main model's own word vectors: each line is the mean of its tokens'
+// rows in the input and output embedding tables, weighted by how rare each
+// token is in the document and centered on the document's mean line.
+// Weaker than an embedding model, but it needs no download and no GPU.
+class WordVectors : public LineRanker {
+public:
+    WordVectors(const fs::path & path, const llama_vocab * vocab)
+        : vocab(vocab), file(path, std::ios::binary) {
+        require(bool(file), "could not open GGUF for word vectors");
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
+            gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
+        require(bool(header), "could not read GGUF metadata for word vectors");
+        const auto file_size = fs::file_size(path);
+        for (const char * name : {"token_embd.weight", "output.weight"}) {
+            const auto index = gguf_find_tensor(header.get(), name);
+            if (index < 0) continue;  // a model with tied embeddings has no output table
+            const auto * shape = gguf_get_tensor_ne(header.get(), index);
+            Table table;
+            table.type = gguf_get_tensor_type(header.get(), index);
+            table.width = static_cast<int>(shape[0]);
+            table.rows = shape[1];
+            table.offset = gguf_get_data_offset(header.get()) + gguf_get_tensor_offset(header.get(), index);
+            table.row_bytes = ggml_row_size(table.type, table.width);
+            require(table.width > 0 && table.rows > 0, "unsupported word vector shape");
+            require(table.type == GGML_TYPE_F32 || ggml_get_type_traits(table.type)->to_float,
+                    "unsupported word vector quantization");
+            require(table.offset <= file_size &&
+                        static_cast<uint64_t>(table.rows) <= (file_size - table.offset) / table.row_bytes,
+                    "word vector rows extend beyond GGUF");
+            tables.push_back(table);
+        }
+        require(!tables.empty(), "GGUF has no token embedding");
+    }
+
+    // Half kept the answer line of 43 of 48 reworded questions at 2,048
+    // tokens (no ranking: 32; 1/4: 40; 3/8: 41) and 48 of 48 in 1,000-line
+    // documents at 8,192 (no ranking: 39). More than half kept no more
+    // and lost README questions that share words with their answer.
+    double share() const override { return 0.5; }
+
+    std::vector<float> scores(const std::string & query, const std::vector<std::string> & texts) override {
+        const size_t n = texts.size();
+        // Row n is the query.
+        std::vector<std::vector<llama_token>> lines;
+        for (const auto & text : texts) lines.push_back(tokens(text));
+        lines.push_back(tokens(query));
+        std::unordered_map<llama_token, int> spread;
+        for (size_t i = 0; i < n; ++i) {
+            std::unordered_set<llama_token> distinct(lines[i].begin(), lines[i].end());
+            for (const auto token : distinct) ++spread[token];
+        }
+        // Each row's tokens with their weight, the inverse document frequency
+        // per use, as a fraction of the row's total weight.
+        std::vector<std::vector<std::pair<llama_token, float>>> weights(n + 1);
+        for (size_t i = 0; i <= n; ++i) {
+            std::unordered_map<llama_token, double> merged;
+            double total = 0;
+            for (const auto token : lines[i]) {
+                const auto found = spread.find(token);
+                const double weight = std::log((n + 1.0) / ((found == spread.end() ? 0 : found->second) + 1.0));
+                if (weight <= 0) continue;
+                merged[token] += weight;
+                total += weight;
+            }
+            for (const auto & [token, weight] : merged) weights[i].push_back({token, static_cast<float>(weight / total)});
+        }
+        std::vector<float> result(n, 0.0f);
+        for (const auto & table : tables) {
+            const size_t width = table.width;
+            std::vector<float> row(width);
+            std::vector<char> encoded(table.row_bytes);
+            // The mean line, from each token's summed weight over all lines.
+            std::unordered_map<llama_token, double> common;
+            for (size_t i = 0; i < n; ++i) {
+                for (const auto & [token, weight] : weights[i]) common[token] += weight / n;
+            }
+            std::vector<float> mean(width, 0.0f);
+            for (const auto & [token, weight] : common) {
+                if (!read(table, token, row, encoded)) continue;
+                for (size_t j = 0; j < width; ++j) mean[j] += static_cast<float>(weight) * row[j];
+            }
+            // Lines in blocks, so a very long prompt needs no more memory than
+            // a block of vectors; the query is row 0 of the first block.
+            std::vector<float> query_vector;
+            for (size_t first = 0; first < n; first += block_lines) {
+                const size_t last = std::min(n, first + block_lines);
+                const size_t skip = query_vector.empty() ? 1 : 0;
+                const size_t count = last - first + skip;
+                std::vector<float> sums(count * width, 0.0f);
+                std::unordered_map<llama_token, std::vector<std::pair<size_t, float>>> uses;
+                if (skip) for (const auto & [token, weight] : weights[n]) uses[token].push_back({0, weight});
+                for (size_t i = first; i < last; ++i) {
+                    for (const auto & [token, weight] : weights[i]) uses[token].push_back({i - first + skip, weight});
+                }
+                for (const auto & [token, list] : uses) {
+                    if (!read(table, token, row, encoded)) continue;
+                    for (const auto & [k, weight] : list) {
+                        float * out = sums.data() + k * width;
+                        for (size_t j = 0; j < width; ++j) out[j] += weight * row[j];
+                    }
+                }
+                for (size_t k = 0; k < count; ++k) {
+                    float * v = sums.data() + k * width;
+                    double norm = 0;
+                    for (size_t j = 0; j < width; ++j) {
+                        v[j] -= mean[j];
+                        norm += double(v[j]) * v[j];
+                    }
+                    const float scale = static_cast<float>(1.0 / std::sqrt(std::max(norm, 1e-12)));
+                    for (size_t j = 0; j < width; ++j) v[j] *= scale;
+                }
+                if (skip) query_vector.assign(sums.begin(), sums.begin() + width);
+                for (size_t i = first; i < last; ++i) {
+                    const float * v = sums.data() + (i - first + skip) * width;
+                    result[i] += std::inner_product(query_vector.begin(), query_vector.end(), v, 0.0f);
+                }
+            }
+        }
+        return result;
+    }
+
+private:
+    struct Table {
+        ggml_type type{};
+        int width = 0;
+        int64_t rows = 0;
+        size_t offset = 0;
+        size_t row_bytes = 0;
+    };
+
+    std::vector<llama_token> tokens(const std::string & text) const {
+        const int count = -llama_tokenize(vocab, text.data(), text.size(), nullptr, 0, false, false);
+        std::vector<llama_token> ids(std::max(count, 0));
+        require(count <= 0 || llama_tokenize(vocab, text.data(), text.size(), ids.data(), count, false, false) == count,
+                "could not tokenize for word vectors");
+        return ids;
+    }
+
+    // Row `token` of the table, scaled to unit length; false if outside it.
+    bool read(const Table & table, llama_token token, std::vector<float> & row, std::vector<char> & encoded) {
+        if (token < 0 || token >= table.rows) return false;
+        file.seekg(table.offset + table.row_bytes * static_cast<uint64_t>(token));
+        require(bool(file.read(encoded.data(), encoded.size())), "could not read a word vector");
+        if (table.type == GGML_TYPE_F32) std::memcpy(row.data(), encoded.data(), encoded.size());
+        else ggml_get_type_traits(table.type)->to_float(encoded.data(), row.data(), table.width);
+        const double norm = std::sqrt(std::max(std::inner_product(row.begin(), row.end(), row.begin(), 0.0), 1e-12));
+        for (auto & value : row) value = static_cast<float>(value / norm);
+        return true;
+    }
+
+    static constexpr size_t block_lines = 2048;  // about 40 MB of 5,120-wide vectors
+
+    const llama_vocab * vocab;
+    std::ifstream file;
+    std::vector<Table> tables;
+};
+
 class PromptRecall {
 public:
+    // Part of the extract budget that the line ranking fills first; below
+    // zero, the ranker's own share.
+    double selector_share = -1;
+    // The question the last extract ranked lines against (for inspection).
+    std::string last_question;
+    // A question written before the document, which the last extract left
+    // room for, to be repeated just before prompt[echo_at], the end of the
+    // request.
+    std::vector<llama_token> echo_tokens;
+    int echo_at = -1;
+
     PromptRecall(const llama_vocab * vocab, const std::vector<llama_token> & prompt, int limit)
         : vocab(vocab), prompt(prompt), limit(limit) {
         if (limit == 0) {
@@ -745,6 +1118,263 @@ public:
         return {prompt.begin() + turn.header, prompt.begin() + turn.begin};
     }
 
+    // Up to capacity of the prompt's own tokens from [first, old_end), in
+    // their original order. Pooled latents keep little of a long document, so
+    // the exact window holds as much of it as it can: the retrieved records,
+    // the framing of every turn, the lines just before the request, the
+    // sentences that share the rarest question terms, then sentences spread
+    // evenly over the rest. Question terms come from prompt[query_begin, end).
+    std::vector<llama_token> extract(int first, int old_end, int capacity, int query_begin,
+                                     LineRanker * selector = nullptr) {
+        const int end = std::clamp(old_end, first, static_cast<int>(prompt.size()));
+        echo_tokens.clear();
+        echo_at = -1;
+        if (end <= first || capacity <= 0) return {};
+        std::vector<char> keep(end, 0);
+        int used = 0;
+        const auto take = [&](int a, int b) {
+            a = std::max(a, first);
+            b = std::min(b, end);
+            int added = 0;
+            for (int i = a; i < b; ++i) added += !keep[i];
+            if (a >= b || used + added > capacity) return false;
+            std::fill(keep.begin() + a, keep.begin() + b, char(1));
+            used += added;
+            return true;
+        };
+        if (limit) {
+            retrieve_records(end);
+            for (const auto & range : restored_ranges) take(range[0].get<int>(), range[1].get<int>());
+        }
+        // Lines, cut after a newline and before and after a control token.
+        // A line over 96 tokens is cut after its sentence ends, and at 96.
+        std::unordered_map<llama_token, std::string> cache;
+        const auto text = [&](llama_token token) -> const std::string & {
+            auto [entry, added] = cache.try_emplace(token);
+            if (added) entry->second = piece(token);
+            return entry->second;
+        };
+        struct Sentence { int a, b; bool framing; double score; };
+        std::vector<Sentence> sentences;
+        constexpr int longest = 96;
+        const auto add = [&](int a, int b) {
+            if (b - a <= longest) {
+                // A role name after a control token (ChatML "user\n") frames the turn too.
+                const bool role = !sentences.empty() && sentences.back().framing && sentences.back().b == a &&
+                                  llama_vocab_is_control(vocab, prompt[a - 1]) && b - a <= 4;
+                sentences.push_back({a, b, role, 0});
+                return;
+            }
+            // A period ends a sentence only before a space, so "13.0.2" and
+            // "README.md" stay whole.
+            const auto spaced = [&](int i) {
+                if (i >= b) return true;
+                const auto & next = text(prompt[i]);
+                return next.empty() || next.front() == ' ' || next.front() == '\n';
+            };
+            for (int s = a, i = a; i < b; ++i) {
+                const auto & t = text(prompt[i]);
+                if (i + 1 == b || i + 1 - s >= longest || t.find_first_of("?!") != std::string::npos ||
+                    t.find("。") != std::string::npos || t.find("！") != std::string::npos ||
+                    t.find("？") != std::string::npos ||
+                    (!t.empty() && (t.back() == ' ' ? t.size() > 1 && t[t.size() - 2] == '.' : t.back() == '.' && spaced(i + 1)))) {
+                    sentences.push_back({s, i + 1, false, 0});
+                    s = i + 1;
+                }
+            }
+        };
+        for (int a = first, i = first; i < end; ++i) {
+            if (llama_vocab_is_control(vocab, prompt[i])) {
+                if (i > a) add(a, i);
+                sentences.push_back({i, i + 1, true, 0});
+                a = i + 1;
+            } else if (i + 1 == end || text(prompt[i]).find('\n') != std::string::npos) {
+                add(a, i + 1);
+                a = i + 1;
+            }
+        }
+        for (const auto & s : sentences) {
+            if (s.framing) take(s.a, s.b);
+        }
+        for (auto s = sentences.rbegin(); s != sentences.rend() && s->b > end - 64; ++s) take(s->a, s->b);
+        // The head of the newest request, through its first blank line, is
+        // kept when it reads as a question or instruction written before the
+        // document.
+        const auto turn = user_turn();
+        const auto words = [&](int a, int b) {
+            std::string out;
+            for (int i = std::max(a, 0); i < b; ++i) {
+                if (!llama_vocab_is_control(vocab, prompt[i])) out += text(prompt[i]);
+            }
+            return out;
+        };
+        const auto blank = [](const std::string & line) { return line.find_first_not_of(" \t\r\n") == std::string::npos; };
+        int head_end = -1;
+        if (turn.header >= 0) {
+            const int head_limit = std::min(128, capacity / 16);
+            int head = 0;
+            for (const auto & s : sentences) {
+                if (s.framing || s.a < turn.begin) continue;
+                const auto line = words(s.a, s.b);
+                if (s.a >= turn.end || blank(line) || head + (s.b - s.a) > head_limit) break;
+                head += s.b - s.a;
+                head_end = s.b;
+                // A token can end a line and hold the blank line after it ("。\n\n").
+                const auto content = line.find_last_not_of(" \t\r\n");
+                if (content != std::string::npos && std::count(line.begin() + content, line.end(), '\n') >= 2) break;
+            }
+        }
+        const bool head_asks = head_end > turn.begin && asks(words(turn.begin, head_end));
+        if (head_asks) take(turn.begin, head_end);
+        // The request is the last paragraph of the turn, unless only the head
+        // reads as one (a question mark or a request word).
+        const int turn_end = turn.header >= 0 ? turn.end : static_cast<int>(prompt.size());
+        std::string question = words(std::max(query_begin, turn.begin), turn_end);
+        if (const auto last = question.find_last_not_of(" \t\r\n"); last != std::string::npos) {
+            question.resize(last + 1);
+            // The lines before it are usually the end of the document, and
+            // would pull the query toward them.
+            if (const auto paragraph = question.rfind("\n\n"); paragraph != std::string::npos) {
+                question.erase(0, paragraph + 2);
+            }
+        }
+        int term_begin = std::max(query_begin, 0), term_end = static_cast<int>(prompt.size());
+        if (head_asks && head_end < std::max(query_begin, turn.begin) && !asks(question)) {
+            question = words(turn.begin, head_end);
+            term_begin = turn.begin;
+            term_end = head_end;
+            // A question far above the end of a long document is easily lost:
+            // with the question at both ends, 48 of 48 reworded lookups in
+            // 700-line documents were answered, against 38 with it only first.
+            // The caller repeats it at the end of the request (before
+            // echo_at), after a blank line, inside this budget.
+            std::vector<llama_token> echo;
+            for (int i = turn.begin; i < turn.end && echo.empty(); ++i) {
+                if (text(prompt[i]) == "\n\n") echo.push_back(prompt[i]);
+            }
+            echo.insert(echo.end(), prompt.begin() + turn.begin, prompt.begin() + head_end);
+            if (used + static_cast<int>(echo.size()) <= capacity) {
+                capacity -= static_cast<int>(echo.size());
+                echo_tokens = std::move(echo);
+                echo_at = turn.end;
+            }
+        }
+        last_question = question;
+        // Rarer question terms weigh more. A term in more than a quarter of
+        // the sentences does not tell them apart and weighs nothing.
+        const double count = static_cast<double>(sentences.size());
+        const auto rarity = [&](int frequency) {
+            return frequency > 0 && frequency * 4 <= count ? std::log(count / frequency) : 0.0;
+        };
+        std::unordered_map<std::string, int> query;
+        for (int i = term_begin; i < term_end && query.size() < 64; ++i) {
+            auto word = term(prompt[i]);
+            if (!word.empty()) query.try_emplace(std::move(word), static_cast<int>(query.size()));
+        }
+        if (!query.empty()) {
+            std::unordered_map<llama_token, int> index;
+            std::vector<std::vector<int>> found(sentences.size());
+            std::vector<int> frequency(query.size());
+            for (size_t s = 0; s < sentences.size(); ++s) {
+                for (int i = sentences[s].a; i < sentences[s].b; ++i) {
+                    auto [entry, added] = index.try_emplace(prompt[i], -1);
+                    if (added) {
+                        const auto word = query.find(term(prompt[i]));
+                        if (word != query.end()) entry->second = word->second;
+                    }
+                    if (entry->second >= 0 && std::find(found[s].begin(), found[s].end(), entry->second) == found[s].end()) {
+                        found[s].push_back(entry->second);
+                        ++frequency[entry->second];
+                    }
+                }
+            }
+            for (size_t s = 0; s < sentences.size(); ++s) {
+                for (const int id : found[s]) sentences[s].score += rarity(frequency[id]);
+            }
+        }
+        std::vector<size_t> ranked;
+        for (size_t s = 0; s < sentences.size(); ++s) {
+            if (sentences[s].score > 0) ranked.push_back(s);
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [&](size_t x, size_t y) {
+            return sentences[x].score > sentences[y].score;
+        });
+        // Unusual sentences: those whose three rarest tokens occur in few
+        // other sentences. In a routine log they are the exceptions.
+        std::unordered_map<llama_token, int> spread;
+        for (const auto & s : sentences) {
+            std::vector<llama_token> distinct(prompt.begin() + s.a, prompt.begin() + s.b);
+            std::sort(distinct.begin(), distinct.end());
+            distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+            for (const auto token : distinct) ++spread[token];
+        }
+        std::vector<std::pair<double, size_t>> unusual;
+        for (size_t s = 0; s < sentences.size(); ++s) {
+            if (sentences[s].framing) continue;
+            std::vector<double> values;
+            for (int i = sentences[s].a; i < sentences[s].b; ++i) values.push_back(std::log(count / spread.at(prompt[i])));
+            std::sort(values.rbegin(), values.rend());
+            values.resize(std::min<size_t>(values.size(), 3));
+            unusual.push_back({std::accumulate(values.begin(), values.end(), 0.0) / std::max<size_t>(values.size(), 1), s});
+        }
+        std::stable_sort(unusual.begin(), unusual.end(), [](const auto & x, const auto & y) { return x.first > y.first; });
+        // With a line ranker, the sentences closest to the question in
+        // meaning fill the first part of the budget (its share).
+        if (selector) {
+            const double portion = selector_share >= 0 ? selector_share : selector->share();
+            std::vector<size_t> candidates;
+            std::vector<std::string> texts;
+            for (size_t s = 0; s < sentences.size(); ++s) {
+                if (sentences[s].framing) continue;
+                std::string line;
+                for (int i = sentences[s].a; i < sentences[s].b; ++i) line += text(prompt[i]);
+                if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
+                candidates.push_back(s);
+                texts.push_back(std::move(line));
+            }
+            if (!candidates.empty() && question.find_first_not_of(" \t\r\n") != std::string::npos) {
+                const auto similarity = selector->scores(question, texts);
+                std::vector<size_t> order(candidates.size());
+                std::iota(order.begin(), order.end(), size_t{0});
+                std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return similarity[x] > similarity[y]; });
+                for (const size_t k : order) {
+                    if (used >= capacity * portion) break;
+                    take(sentences[candidates[k]].a, sentences[candidates[k]].b);
+                }
+            }
+        }
+        // Half of the budget for the question, a quarter for unusual
+        // sentences, then even coverage, then the question again.
+        for (const size_t s : ranked) {
+            if (used >= capacity / 2) break;
+            take(sentences[s].a, sentences[s].b);
+        }
+        for (const auto & [value, s] : unusual) {
+            if (used >= capacity * 3 / 4) break;
+            take(sentences[s].a, sentences[s].b);
+        }
+        int rest = 0;
+        for (const auto & s : sentences) rest += static_cast<int>(std::count(keep.begin() + s.a, keep.begin() + s.b, char(0)));
+        const double share = rest > 0 ? std::min(1.0, double(capacity - used) / rest) : 0;
+        double credit = 0;
+        for (const auto & s : sentences) {
+            if (std::all_of(keep.begin() + s.a, keep.begin() + s.b, [](char k) { return k; })) continue;
+            credit += share;
+            if (credit >= 1.0 - 1e-9 && take(s.a, s.b)) credit -= 1.0;
+        }
+        for (const size_t s : ranked) take(sentences[s].a, sentences[s].b);
+        for (const auto & s : sentences) take(s.a, s.b);
+        restored_ranges = json::array();
+        std::vector<llama_token> result;
+        for (int i = first; i < end; ++i) {
+            if (!keep[i]) continue;
+            if (i == first || !keep[i - 1]) restored_ranges.push_back({i, i});
+            restored_ranges.back()[1] = i + 1;
+            result.push_back(prompt[i]);
+        }
+        return result;
+    }
+
     // Record-oriented input needs the label and the value, which can be
     // separated by more than half a window. Score complete lines against the
     // final user paragraph and allow multiple records within a finite budget.
@@ -779,30 +1409,61 @@ public:
         const bool focused_reference = std::count_if(records.begin(), records.end(), [&](const Record & record) {
             return record.has_reference && record.end <= bridge && !record.excluded && record.terms;
         }) >= 2;
+        // Identifiers that a selected record shares with a few other records,
+        // such as a code given for an alias. The record they name is the
+        // second hop, even when it repeats no word of the question.
+        std::vector<std::string> links;
+        const auto linked = [&](const Record & record) {
+            return std::any_of(links.begin(), links.end(), [&](const std::string & id) {
+                return std::binary_search(record.ids.begin(), record.ids.end(), id);
+            });
+        };
+        // Copied spans. An identified record grows over the lines that follow
+        // its heading, since a block can put the value on a later line.
+        std::vector<std::pair<int,int>> spans;
         for (int slot = 0; slot < 3; ++slot) {
             double best = 0;
             size_t found = records.size();
+            bool found_link = false;
             for (size_t i = 0; i < records.size(); ++i) {
                 const auto & record = records[i];
                 if (record.end > bridge || record.end - record.start > remaining || record.excluded ||
-                    (focused_reference && !record.has_reference) ||
-                    std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
+                    std::any_of(spans.begin(), spans.end(), [&](const auto & span) {
+                        return span.first <= record.start && record.end <= span.second;
+                    })) continue;
+                const bool link = linked(record);
+                if (focused_reference && !record.has_reference && !link) continue;
                 const uint32_t new_terms = record.terms & ~covered;
-                if (!new_terms) continue;
+                if (!new_terms && !link) continue;
                 const double value = (record.phrase_score + record_score(record.terms) +
-                                      record_score(new_terms)) * (record.has_reference ? 2 : 1);
+                                      record_score(new_terms)) * (record.has_reference ? 2 : 1) * (link ? 2 : 1);
                 if (value > best) {
                     best = value;
                     found = i;
+                    found_link = link;
                 }
             }
             if (found == records.size()) break;
             const auto & record = records[found];
-            covered |= record.terms;
-            remaining -= record.end - record.start;
+            const int stop = record.has_reference || found_link
+                ? block_end(record, std::min({bridge, record.start + limit, record.start + remaining}))
+                : record.end;
+            covered |= record.terms | span_terms(record.end, stop);
+            remaining -= stop - record.start;
             selected.push_back(found);
+            spans.push_back({record.start, stop});
+            for (const auto & id : record.ids) {
+                // Short numbers after a word (月3 in 12月3日) are too common to link records.
+                if (static_cast<unsigned char>(id.front()) >= 0x80) continue;
+                const auto count = record_ids.find(id);
+                if (count != record_ids.end() && count->second >= 2 && count->second <= 4 &&
+                    !std::binary_search(query_ids.begin(), query_ids.end(), id)) links.push_back(id);
+            }
         }
-        if (selected.size() < 2 && std::none_of(records.begin(),records.end(),
+        // A record that names the question's identifier is the evidence.
+        // Replacing it with a fixed window can cut it or pick a neighbour.
+        const bool identified = selected.size() == 1 && records[selected.front()].has_reference;
+        if (selected.size() < 2 && !identified && std::none_of(records.begin(),records.end(),
                 [](const Record & record) { return record.excluded; })) {
             auto legacy = retrieve_diverse(old_end);
             if (selected.empty() || restored_ranges.size() != 1 || legacy.size() != size_t(limit)) {
@@ -829,8 +1490,14 @@ public:
             restored_ranges.push_back({first, last});
             result.insert(result.end(), prompt.begin() + first, prompt.begin() + last);
         };
-        std::sort(selected.begin(), selected.end());
-        for (size_t i : selected) append(records[i].start, records[i].end);
+        // A block selected later can cover lines selected earlier. Copy each
+        // prompt token once.
+        std::sort(spans.begin(), spans.end());
+        int copied_end = 0;
+        for (const auto & [first, last] : spans) {
+            if (std::max(first, copied_end) < last) append(std::max(first, copied_end), last);
+            copied_end = std::max(copied_end, last);
+        }
         if (bridge < cutoff) append(bridge, cutoff);
         return result;
     }
@@ -842,7 +1509,73 @@ private:
         double phrase_score;
         bool excluded;
         bool has_reference;
+        std::vector<std::string> ids;  // sorted identifiers in the line
     };
+
+    // Codes and numbers (NX-349, SKU-946, 47320) compared as whole words.
+    // Tokenizers split digits, so token terms cannot tell such records apart.
+    // Full-width ASCII is folded, so ＮＸ－３４９ is NX-349.
+    static std::vector<std::string> identifiers(std::string_view text) {
+        std::string folded;
+        folded.reserve(text.size());
+        for (size_t i = 0; i < text.size(); ++i) {
+            const auto c = static_cast<unsigned char>(text[i]);
+            if (c == 0xEF && i + 2 < text.size()) {
+                const unsigned code = ((c & 0x0Fu) << 12) | ((static_cast<unsigned char>(text[i + 1]) & 0x3Fu) << 6) |
+                                      (static_cast<unsigned char>(text[i + 2]) & 0x3Fu);
+                if (code >= 0xFF01 && code <= 0xFF5E) {
+                    folded += static_cast<char>(code - 0xFF01 + 0x21);
+                    i += 2;
+                    continue;
+                }
+            }
+            folded += static_cast<char>(c);
+        }
+        const auto alnum = [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        };
+        std::vector<std::string> result;
+        for (size_t i = 0; i < folded.size();) {
+            if (!alnum(folded[i])) {
+                ++i;
+                continue;
+            }
+            size_t j = i;
+            int digits = 0;
+            bool letters = false;
+            while (j < folded.size()) {
+                const char c = folded[j];
+                if (alnum(c)) {
+                    digits += c >= '0' && c <= '9';
+                    letters |= c > '9';
+                    ++j;
+                } else if (std::string_view("-_./:").find(c) != std::string_view::npos &&
+                           j + 1 < folded.size() && alnum(folded[j + 1])) {
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            // Short counts such as "3" or "10" are not identifiers, except
+            // right after a word character of another script: 議題12, 第3.
+            if ((letters && digits) || digits >= 3) {
+                result.push_back(folded.substr(i, j - i));
+            } else if (!letters && j - i <= 2 && i > 0 && static_cast<unsigned char>(folded[i - 1]) >= 0x80) {
+                size_t lead = i - 1;
+                while (lead > 0 && (static_cast<unsigned char>(folded[lead]) & 0xC0) == 0x80) --lead;
+                const auto mark = std::string_view(folded).substr(lead, i - lead);
+                // Not after CJK punctuation (U+3000-U+303F) such as 、。「
+                if (!(mark.size() == 3 && static_cast<unsigned char>(mark[0]) == 0xE3 &&
+                      static_cast<unsigned char>(mark[1]) == 0x80)) {
+                    result.push_back(folded.substr(lead, j - lead));
+                }
+            }
+            i = j;
+        }
+        std::sort(result.begin(), result.end());
+        result.erase(std::unique(result.begin(), result.end()), result.end());
+        return result;
+    }
 
     llama_token marker(std::string_view text) const {
         llama_token token;
@@ -976,15 +1709,15 @@ private:
                  prompt.begin() + lines.back().second, [&](llama_token id) {
                      return cache.at(id).find_first_not_of(" \t\n\r") == std::string::npos;
                  })) lines.pop_back();
+        line_bounds = lines;
+        token_terms.clear();
         if (lines.size() < 3) return;
         const int query_start = std::max(lines.back().first, end - 128);
         std::string query_text;
         for (int i = std::max(lines.back().first, end - 256); i < end; ++i) query_text += cache.at(prompt[i]);
         const auto labels = excluded_labels(query_text);
-        static const std::regex reference_pattern(R"([[:alpha:]][[:alnum:]]{0,15}[-_][0-9][[:alnum:]-]{1,20})");
-        std::vector<std::string> references;
-        for (std::sregex_iterator it(query_text.begin(),query_text.end(),reference_pattern), last;
-             it != last; ++it) references.push_back(it->str());
+        query_ids = identifiers(query_text);
+        record_ids.clear();
         std::unordered_map<std::string,int> query;
         std::unordered_map<uint64_t,int> phrases;
         const auto join = [](llama_token a, llama_token b) {
@@ -999,12 +1732,15 @@ private:
         if (query.empty()) return;
         std::unordered_map<llama_token,int> index;
         std::array<int,32> counts{};
+        token_terms_begin = begin;
+        token_terms.assign(query_start - begin, -1);
         for (int i = begin; i < query_start; ++i) {
             auto [entry, added] = index.try_emplace(prompt[i], -1);
             if (added) {
                 const auto word = query.find(term(prompt[i]));
                 if (word != query.end()) entry->second = word->second;
             }
+            token_terms[i - begin] = static_cast<int8_t>(entry->second);
             if (entry->second >= 0) ++counts[entry->second];
             if (i > begin) {
                 const auto hit = phrases.find(join(prompt[i-1], prompt[i]));
@@ -1035,11 +1771,52 @@ private:
             const bool excluded = std::any_of(labels.begin(),labels.end(),[&](const std::string & label) {
                 return heading.find(label) != std::string_view::npos;
             });
-            const bool has_reference = std::any_of(references.begin(),references.end(),[&](const std::string & ref) {
-                return raw.find(ref) != std::string::npos;
+            auto ids = identifiers(raw);
+            const bool has_reference = std::any_of(query_ids.begin(), query_ids.end(), [&](const std::string & id) {
+                return std::binary_search(ids.begin(), ids.end(), id);
             });
-            records.push_back({a,b,terms,score,excluded,has_reference});
+            for (const auto & id : ids) ++record_ids[id];
+            records.push_back({a,b,terms,score,excluded,has_reference,std::move(ids)});
         }
+    }
+
+    // Query terms that occur in prompt[first, last).
+    uint32_t span_terms(int first, int last) const {
+        uint32_t terms = 0;
+        for (int i = std::max(first, token_terms_begin);
+             i < last && i - token_terms_begin < static_cast<int>(token_terms.size()); ++i) {
+            if (const int id = token_terms[i - token_terms_begin]; id >= 0) terms |= uint32_t{1} << id;
+        }
+        return terms;
+    }
+
+    // The end of the block that a record heads: the lines after it, up to a
+    // line that opens like the record itself (its next sibling), a blank or
+    // framing line, or max_end. Digits are ignored when comparing openings,
+    // so lines that start with different numbers are still siblings.
+    int block_end(const Record & record, int max_end) const {
+        const auto opening = [&](int index) {
+            auto text = piece(prompt[index]);
+            for (char & c : text) {
+                if (c >= '0' && c <= '9') c = '0';
+            }
+            return text;
+        };
+        const auto first = opening(record.start);
+        int stop = record.end;
+        for (auto line = std::lower_bound(line_bounds.begin(), line_bounds.end(), std::pair{record.end, 0});
+             line != line_bounds.end() && line->first == stop && line->second <= max_end; ++line) {
+            const auto [a, b] = *line;
+            if (opening(a) == first) break;
+            bool blank = true;
+            for (int i = a; i < b; ++i) {
+                if (llama_vocab_is_control(vocab, prompt[i])) return stop;
+                blank = blank && piece(prompt[i]).find_first_not_of(" \t\r\n") == std::string::npos;
+            }
+            if (blank) break;
+            stop = b;
+        }
+        return stop;
     }
 
     static bool word_char(unsigned char c) {
@@ -1101,6 +1878,11 @@ private:
     int record_prompt_end = -1;
     std::array<double,32> record_weights{};
     std::vector<Record> records;
+    std::vector<std::string> query_ids;                  // sorted identifiers in the question
+    std::unordered_map<std::string,int> record_ids;      // records naming each identifier
+    std::vector<std::pair<int,int>> line_bounds;         // every line of the request
+    std::vector<int8_t> token_terms;                     // query term per archived token, or -1
+    int token_terms_begin = 0;
 };
 
 using TokenObserver = std::function<bool(const std::vector<llama_token> &)>;
@@ -1151,13 +1933,44 @@ struct TextBoundary {
     }
 };
 
+// The state after the earlier turns of a chat. Each turn sends the whole
+// history again; when the next prompt starts with these tokens, only the rest
+// is read. The state is saved where the reply header starts, so the previous
+// answer is read again as the template renders it into the history.
+struct PromptCache {
+    std::vector<llama_token> tokens;
+    std::vector<uint8_t> state;
+    bool compact_kv = false;
+};
+
+// Where the newest turn header starts (ChatML, Llama 3, Gemma, Inkling), or
+// the last prompt token. The prompt's state up to there can be reused.
+static size_t reply_start(const llama_vocab * vocab, const std::vector<llama_token> & prompt) {
+    std::vector<llama_token> openers;
+    for (std::string_view marker : {"<|im_start|>", "<|start_header_id|>", "<start_of_turn>", "<|message_model|>"}) {
+        llama_token token;
+        if (llama_tokenize(vocab, marker.data(), marker.size(), &token, 1, false, true) == 1 &&
+                llama_vocab_is_control(vocab, token)) {
+            openers.push_back(token);
+        }
+    }
+    const auto last = std::find_first_of(prompt.rbegin(), prompt.rend(), openers.begin(), openers.end());
+    const size_t start = last == prompt.rend() ? prompt.size() : static_cast<size_t>(prompt.rend() - last) - 1;
+    // At least the last prompt token is read, for the first answer's logits.
+    return std::min(start, prompt.size() - 1);
+}
+
 static json full_context(llama_model * model, const std::vector<llama_token> & prompt,
                          int budget, int threads, llama_sampler * sampler = nullptr,
                          const TextBoundary & boundary = {}, const TokenObserver & observe = {},
-                         ResponseStarts starts = {}, const std::vector<llama_token> & draft = {}) {
+                         ResponseStarts starts = {}, const std::vector<llama_token> & draft = {},
+                         PromptCache * cache = nullptr) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     double prefill_seconds = 0;
+    const auto * vocab = llama_model_get_vocab(model);
+    const size_t split = cache ? reply_start(vocab, prompt) : 0;
+    size_t reused = 0;
     // Inkling also stores short-convolution state. Retain enough snapshots
     // to roll that state back alongside the attention keys and values.
     const int rollback = draft.size() > 1 ? static_cast<int>(draft.size()) - 1 : 0;
@@ -1180,13 +1993,28 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
             target = std::make_unique<Session>(model, limit, threads, false, snapshots, compact_kv);
         }
         const auto before_prefill = Clock::now();
-        target->append(prompt.data(), prompt.size());
+        size_t read = 0;
+        if (cache && snapshots == 0) {
+            if (!cache->state.empty() && cache->compact_kv == compact_kv && cache->tokens.size() < prompt.size() &&
+                    std::equal(cache->tokens.begin(), cache->tokens.end(), prompt.begin()) &&
+                    target->load_state(cache->state, static_cast<llama_pos>(cache->tokens.size()))) {
+                read = cache->tokens.size();
+            }
+            reused = read;
+            if (split > read) {
+                target->append(prompt.data() + read, split - read);
+                cache->state = target->save_state();
+                cache->tokens.assign(prompt.begin(), prompt.begin() + split);
+                cache->compact_kv = compact_kv;
+                read = split;
+            }
+        }
+        target->append(prompt.data() + read, prompt.size() - read);
         target->synchronize();
         prefill_seconds += std::chrono::duration<double>(Clock::now() - before_prefill).count();
     };
     allocate(rollback);
     const double initial_prefill_seconds = prefill_seconds;
-    const auto * vocab = llama_model_get_vocab(model);
     const int vocabulary = llama_vocab_n_tokens(vocab);
     ResponsePrefix prefix(std::move(starts));
     std::vector<llama_token> tokens;
@@ -1250,6 +2078,7 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
     return {{"mode", "baseline"}, {"tokens", tokens}, {"text", detokenize(vocab, tokens)},
             {"global_positions", target->position}, {"prompt_tokens", prompt.size()}, {"stopped", stopped},
             {"draft_proposed", draft.size()}, {"draft_accepted", accepted},
+            {"cached_prompt_tokens", reused},
             {"prefill_seconds", initial_prefill_seconds},
             {"first_seconds", std::chrono::duration<double>(sampled_first - started).count()},
             {"decode_seconds", std::chrono::duration<double>(sampled_last - sampled_first).count()},
@@ -1412,18 +2241,51 @@ public:
                 retrofit = std::make_unique<RetrofitHierarchy>(path, weights.width, description);
             } else {
                 learned = std::make_unique<LearnedHierarchy>(path, weights.width, description);
+                // An optional embedding model that ranks lines for the exact window.
+                if (const auto found = description.find("selector");
+                        found != description.end() && found->is_string() && !found->get<std::string>().empty()) {
+                    selector = std::make_unique<Selector>(fs::u8path(found->get<std::string>()), cuda);
+                }
+                // Otherwise the main model's own word vectors rank the lines.
+                if (!selector && description.value("word_vectors", true)) {
+                    word_vectors = std::make_unique<WordVectors>(weights.path, llama_model_get_vocab(model.get()));
+                }
             }
         }
     }
 
     bool portable_mode() const { return manifest.at("format") == portable_format; }
 
+    // Offline studies compare exact budgets on one loaded model; -1 uses the manifest's.
+    int exact_override = -1;
+    std::unique_ptr<Selector> selector;
+    std::unique_ptr<WordVectors> word_vectors;
+    // Offline studies turn the word-vector ranking off, or set the ranked
+    // share of the budget (-1: the ranker's own), to compare.
+    bool word_ranking = true;
+    double ranker_share = -1;
+    // A chat about one document reads only each turn's new tokens.
+    PromptCache prompt_cache;
+    bool prompt_caching = true;
+
     json generate(const std::vector<llama_token> & prompt, int budget, int threads,
                   llama_sampler * sampler = nullptr, const TextBoundary & boundary = {},
                   const TokenObserver & observe = {}, ResponseStarts starts = {}) {
         if (learned) {
+            const int exact = exact_override >= 0 ? exact_override : learned->exact_tokens;
+            // A prompt that fits the exact budget is read in full, as the
+            // original model would. Compression only applies beyond it.
+            if (exact > 0 && static_cast<int>(prompt.size()) <= exact) {
+                auto result = full_context(model.get(), prompt, budget, threads, sampler, boundary, observe,
+                                           std::move(starts), {}, prompt_caching ? &prompt_cache : nullptr);
+                result["exact_tokens"] = exact;
+                return result;
+            }
             return hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
-                           observe, std::move(starts));
+                           observe, std::move(starts), nullptr, exact,
+                           selector ? static_cast<LineRanker *>(selector.get())
+                                    : word_ranking ? word_vectors.get() : nullptr,
+                           ranker_share);
         }
         if (retrofit) {
             return generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads, sampler,
@@ -1950,6 +2812,15 @@ static void worker(json config, int context, int threads, bool cuda, bool offlin
             const int requested = limit.get<int>();
             stream = request.value("stream", false);
             reference = offline_probe && request.value("reference", false);
+            runtime.exact_override = offline_probe ? request.value("exact_tokens", -1) : -1;
+            runtime.prompt_caching = !offline_probe || request.value("prompt_cache", true);
+            runtime.word_ranking = !offline_probe || request.value("word_vectors", true);
+            runtime.ranker_share = offline_probe ? request.value("ranker_share", -1.0) : -1.0;
+            require(runtime.ranker_share == -1.0 || (runtime.ranker_share >= 0 && runtime.ranker_share <= 1),
+                    "ranker_share must be between 0 and 1");
+            require(runtime.exact_override == -1 || runtime.exact_override == 0 ||
+                        (runtime.exact_override >= 256 && runtime.exact_override <= 1 << 20),
+                    "invalid exact token budget");
             omit_initial_prefix = offline_probe && request.value("omit_initial_prefix", false);
             require(!omit_initial_prefix || (!reference && !stream), "initial prefix ablation is offline only");
             framed = request.value("framed", false);
@@ -2065,6 +2936,12 @@ static void worker(json config, int context, int threads, bool cuda, bool offlin
     }
 }
 
+// "cuda" and "gpu" both offload to a GPU; see load_model for the device order.
+static bool gpu_device(const std::string & device) {
+    require(device == "cpu" || device == "cuda" || device == "gpu", "device must be cpu, cuda or gpu");
+    return device != "cpu";
+}
+
 static int worker_main(int argc, char ** argv) {
     try {
         if (argc == 3 && std::string(argv[1]) == "check-portable") {
@@ -2077,20 +2954,18 @@ static int worker_main(int argc, char ** argv) {
             llama_backend_free();
         } else if (argc == 5 && std::string(argv[1]) == "calibrate-portable") {
             const std::string device = argv[4];
-            require(device == "cpu" || device == "cuda", "invalid calibration device");
             llama_backend_init();
-            calibrate_portable(argv[2], argument(argv[3], 1, 256), device == "cuda");
+            calibrate_portable(argv[2], argument(argv[3], 1, 256), gpu_device(device));
             llama_backend_free();
         } else if (argc == 5 && std::string(argv[1]) == "run-internal") {
             const std::string device = argv[4];
-            require(device == "cpu" || device == "cuda", "invalid run device");
             llama_backend_init();
             run(receive_bundle_config(), argument(argv[2], 1, 4096),
-                argument(argv[3], 1, 256), device == "cuda");
+                argument(argv[3], 1, 256), gpu_device(device));
             llama_backend_free();
         } else if (argc == 5 && std::string(argv[1]) == "serve-internal") {
             const std::string device = argv[4];
-            require(device == "cpu" || device == "cuda", "invalid worker device");
+            const bool gpu = gpu_device(device);
             llama_log_set([](ggml_log_level level, const char * message, void *) {
                 if (level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR) {
                     std::cerr << message;
@@ -2098,7 +2973,7 @@ static int worker_main(int argc, char ** argv) {
             }, nullptr);
             llama_backend_init();
             worker(receive_bundle_config(), argument(argv[2], 1, 1048576),
-                   argument(argv[3], 1, 256), device == "cuda");
+                   argument(argv[3], 1, 256), gpu);
             llama_backend_free();
         } else {
             std::cerr << "Use photon.py chat MODEL.photon to start inference.\n";

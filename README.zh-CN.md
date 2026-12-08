@@ -18,7 +18,7 @@ PHOTON Rebuilt 将兼容的 GGUF 文本模型转换为 `.photon` 模型包，以
 目前已确认以下问题：
 
 - 转换器可能无法正确转换某些模型，导致转换后的模型回答质量下降。
-- 推理引擎的问题可能导致长文阅读理解的准确率下降。
+- 推理引擎的问题可能导致长文阅读理解的准确率下降（[阅读长文](#阅读长文--exact-tokens)中的设置已有所改善）。
 
 欢迎提交修复这些问题的 Pull Request。
 
@@ -77,6 +77,72 @@ py -3.12 .\shino-engine chat .\.photon\model.photon --device cpu
 
 仅使用 PyTorch 校准后端时才需要安装 PyTorch 和 Transformers。原生校准及预先转换的模型包仅需上述基础依赖。
 
+## Windows x64 GPU 推理（Vulkan）
+
+若 GPU 驱动支持 Vulkan，构建时加上 `--vulkan` 即可在 GPU 上推理。已使用 MSYS2 UCRT64 GCC 验证。请先安装 `mingw-w64-ucrt-x86_64-vulkan-headers`、`mingw-w64-ucrt-x86_64-vulkan-loader` 和 `mingw-w64-ucrt-x86_64-shaderc`。若未设置 `VULKAN_SDK` 且 `glslc` 在 PATH 中，构建会自动使用该 UCRT64 目录。
+
+~~~powershell
+py -3.12 .\build.py --llama-source ..\llama.cpp --vulkan
+py -3.12 .\shino-engine chat .\.photon\model.photon --device gpu
+~~~
+
+在 RTX 4070（12 GB）和 Ryzen 7 5700X 上，Qwen3.8 27B IQ2_S 的生成速度从 CPU 的约每秒 3 个 token 提高到约每秒 36 个。输入为 2,266 个 token 时，完整上下文推理的首个 token 时间从约 142 秒缩短到约 2.4 秒，PHOTON 推理从约 6.9 秒缩短到约 0.6 秒。首次启动时，准备 GPU 着色器可能需要约一分钟。
+
+## 阅读长文（`--exact-tokens`）
+
+PHOTON 把长输入每 64 个 token 汇总成一个潜在向量来加快阅读，但汇总几乎保留不了文章内容。因此，不超过 `--exact-tokens` 的输入不压缩，像原模型一样完整读取。更长的输入会按原顺序保留至多这么多原文 token：与问题意思相近的行、包含问题中词语的行、内容特殊的行，以及在全文中均匀选取的行。回答在此范围内也保持原文。GPU 默认 8192，CPU 默认 1024；`--exact-tokens 0` 恢复以前的行为。
+
+在 GPU 上，用约 3,000、8,000 和 16,000 个 token 的点检记录和文章提出 30 个问题，询问异常件数、所有异常记录编号、特别事件、第一条记录和话题。
+
+| 方式 | 正确率 | 首个 token（约 16,000 个 token） |
+| --- | --- | --- |
+| 原模型（完整上下文） | 0.87 | 约 17.5 秒 |
+| 以前的 PHOTON | 0.35 | 约 1.2 秒 |
+| `--exact-tokens 8192`（默认） | 0.87 | 约 9.8 秒 |
+| `--exact-tokens 4096` | 0.87 | 约 5.4 秒 |
+
+对话长度在完整读取范围内时，会把读完之前各轮后的状态保留在内存中，下一个问题只读取新增的部分。对约 5,900 个 token 的文档连续提问 3 次，第 2 次和第 3 次回答的首个 token 时间从约 6 秒缩短到约 1 秒，回答与重新完整读取时相同。8,192 个 token 时保存的状态小于 1 GB。
+
+### 保留意思相近的行（词向量、`--selector`）
+
+问题与文档用词不同时（文档写"水管破裂"，问题问"水溢出来"），靠词语匹配找不到答案所在的行。因此，比 `--exact-tokens` 更长的输入会把一部分原文 token 用于与问题意思最接近的行。
+
+- 默认用主模型自身的词向量（输入和输出嵌入表）衡量各行与问题的意思远近，最接近的行占用一半原文 token。不需要额外下载，也不需要 GPU；1,000 行的文档在 CPU 上约需 0.2 秒。
+- 给 `--selector` 指定一个小型嵌入模型后，可以更准确地衡量意思远近，最接近的行占用八分之三的原文 token。可使用 [Qwen/Qwen3-Embedding-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) 中的 `Qwen3-Embedding-0.6B-Q8_0.gguf`（约 640 MB）。该模型只在为各行排序时加载，用完立即释放，因此请求之间不占用 GPU 内存。对同一文档继续提问时，会重复使用各行的计算结果。在 CPU 上一次排序需要几十秒，建议配合 GPU 使用。
+
+~~~sh
+./shino-engine chat .photon/model.photon --device gpu --selector Qwen3-Embedding-0.6B-Q8_0.gguf
+~~~
+
+在 GPU 上，用工作记录提出 48 个问题，用与记录不同的词语询问其中的事件。"不按意思选择"指不使用词向量的旧行为。
+
+| 文档 | 方式 | 答对 | 首个 token |
+| --- | --- | --- | --- |
+| 300 行（约 6,900 个 token） | 原模型（完整上下文） | 44/48 | 约 7.2 秒 |
+| 〃 | `--exact-tokens 1024`（CPU 默认长度），不按意思选择 → 词向量 | 18/48 → 31/48 | 约 1.7 秒 |
+| 〃 | `--exact-tokens 2048`，不按意思选择 → 词向量 | 32/48 → 41/48 | 约 2.8 秒 |
+| 〃 | `--exact-tokens 2048 --selector ...` | 46/48 | 约 3.1 秒 |
+| 1,000 行（约 22,000 个 token） | 原模型（完整上下文） | 42/48 | 约 27.7 秒 |
+| 〃 | 默认（`--exact-tokens 8192`），不按意思选择 → 词向量 | 37/48 → 44/48 | 约 10.5 秒 |
+| 〃 | 默认加 `--selector ...` | 46/48 | 约 10.8 秒 |
+
+在上面 30 个问题中约 8,000 和 16,000 个 token 的 20 个问题上（`--exact-tokens 2048` 和 `4096`），使用词向量或 `--selector` 后正确率都不变。
+
+### 问题写在文档前面时
+
+在比 `--exact-tokens` 更长的输入中，如果最后一段不像问题或请求（没有"？""请""ください"等），而第一段像问题，就把第一段（到第一个空行为止，最多 128 个 token）当作问题。这一段保持原文，并在输入末尾再放一次，因为长文档前面的问题容易被模型遗漏。
+
+| 文档（问题在前） | 方式 | 答对 | 首个 token |
+| --- | --- | --- | --- |
+| 300 行，`--exact-tokens 2048` | 原模型（完整上下文） | 44/48 | 约 7.0 秒 |
+| 〃 | 再放一次问题之前 → 之后（不按意思选择） | 31/48 → 32/48 | 约 2.7 秒 |
+| 〃 | 默认（词向量） | 42/48 | 约 2.8 秒 |
+| 〃 | 加 `--selector`，之前 → 之后 | 45/48 → 47/48 | 约 3.1 秒 |
+| 700 行（约 15,500 个 token），默认 | 原模型（完整上下文） | 36/48 | 约 18.6 秒 |
+| 〃 | 再放一次问题之前 → 之后（不按意思选择） | 38/48 → 45/48 | 约 10.0 秒 |
+| 〃 | 默认（词向量） | 48/48 | 约 10.1 秒 |
+| 〃 | 加 `--selector`，之前 → 之后 | 38/48 → 47/48 | 约 10.5 秒 |
+
 ## 选择 GGUF 并转换为 `.photon`
 
 1. 在终端运行 `./shino-engine`。
@@ -125,8 +191,10 @@ py -3.12 .\shino-engine chat .\.photon\model.photon --device cpu
 | `--output-dir ./models` | 指定转换输出目录 |
 | `--sidecar hierarchy.gguf` | 指定转换使用的层级权重 |
 | `chat ... --prompt "你好" --max-tokens 128` | 生成一次回复后退出 |
-| `chat ... --device cpu` / `--device cuda` | 选择推理设备 |
+| `chat ... --device cpu` / `--device gpu` / `--device cuda` | 选择推理设备（`gpu` 使用 CUDA 或 Vulkan） |
 | `chat ... --threads 4 --context 8192` | 设置 CPU 线程数和上下文长度上限 |
+| `chat ... --exact-tokens 8192` | 不超过此长度的输入不压缩、完整读取；更长的输入也保留这么多原文 token（默认 GPU 为 8192，CPU 为 1024，`0` 为关闭） |
+| `chat ... --selector Qwen3-Embedding-0.6B-Q8_0.gguf` | 在长输入中，用小型嵌入模型代替默认的词向量，选出与问题意思相近的行并保留（可选，适用于 GPU） |
 | `chat ... --bundle-cache ./cache` | 指定解包缓存位置 |
 | `python3 converter.py inspect model.gguf` | 查看 GGUF 架构和张量元数据 |
 | `/clear` | 清除当前对话历史 |

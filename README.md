@@ -18,7 +18,7 @@ This is an experimental version. Correct operation is not guaranteed.
 Known issues:
 
 - The model converter may not convert some models correctly, which can reduce the quality of the model's responses.
-- Inference engine issues can reduce accuracy on long-document reading and comprehension tasks.
+- Inference engine issues can reduce accuracy on long-document reading and comprehension tasks (improved by the settings in [Read long documents](#read-long-documents---exact-tokens)).
 
 Pull requests that fix these issues are welcome.
 
@@ -77,6 +77,72 @@ For the Linux examples below, replace `./shino-engine` with `py -3.12 .\shino-en
 
 Install PyTorch and Transformers only for the Torch calibration backend. The native backend and prebuilt bundles use the base dependencies above.
 
+## Windows x64 GPU inference (Vulkan)
+
+If the GPU driver supports Vulkan, build with `--vulkan` to run inference on the GPU. This was tested with MSYS2 UCRT64 GCC. Install `mingw-w64-ucrt-x86_64-vulkan-headers`, `mingw-w64-ucrt-x86_64-vulkan-loader` and `mingw-w64-ucrt-x86_64-shaderc` first. When `VULKAN_SDK` is not set and `glslc` is on PATH, the build uses that UCRT64 prefix.
+
+~~~powershell
+py -3.12 .\build.py --llama-source ..\llama.cpp --vulkan
+py -3.12 .\shino-engine chat .\.photon\model.photon --device gpu
+~~~
+
+On an RTX 4070 (12 GB) with a Ryzen 7 5700X, Qwen3.8 27B IQ2_S generated about 36 tokens per second instead of about 3 on the CPU. With a 2,266-token input, the first token took about 2.4 seconds instead of 142 with full-context inference, and about 0.6 seconds instead of 6.9 with PHOTON inference. The first start can spend about a minute preparing GPU shaders.
+
+## Read long documents (`--exact-tokens`)
+
+PHOTON reads a long input quickly by pooling every 64 tokens, but the pooled latents keep little of a document's content. An input of at most `--exact-tokens` tokens is therefore not compressed: it is read in full, as the original model would. A longer input keeps up to this many of its own tokens exact: the lines closest in meaning to the question, the lines that share its words, lines with unusual content, and lines spread evenly over the document, in their original order. The answer also stays exact while it fits. The default is 8192 on a GPU and 1024 on the CPU; `--exact-tokens 0` restores the earlier behavior.
+
+On the GPU, 30 questions about inspection logs and texts of about 3,000, 8,000 and 16,000 tokens asked for the number of faults, every faulty record number, the unusual events, the first record, and the topic.
+
+| Mode | Score | First token (about 16,000 tokens) |
+| --- | --- | --- |
+| Original model (full context) | 0.87 | about 17.5 s |
+| Earlier PHOTON | 0.35 | about 1.2 s |
+| `--exact-tokens 8192` (default) | 0.87 | about 9.8 s |
+| `--exact-tokens 4096` | 0.87 | about 5.4 s |
+
+When a conversation is short enough to be read in full, the state after the earlier turns stays in memory, and the next question reads only the new tokens. In three questions about a document of about 5,900 tokens, the first token of the second and third answers came after about 1 second instead of about 6, with the same answers as a full re-read. The saved state takes less than 1 GB at 8,192 tokens.
+
+### Keep the lines closest in meaning (word vectors, `--selector`)
+
+When a question uses other words than the document (the document says "a water pipe burst", the question asks when "water overflowed"), matching words does not find the line that answers it. An input longer than `--exact-tokens` therefore spends part of its exact tokens on the lines closest in meaning to the question.
+
+- By default, the main model's own word vectors (its input and output embedding tables) measure how close each line is to the question, and the closest lines fill half of the exact tokens. This needs no download and no GPU; a 1,000-line document takes about 0.2 seconds on the CPU.
+- With a small embedding model given to `--selector`, closeness is measured more accurately, and the closest lines fill three eighths of the exact tokens. The model is `Qwen3-Embedding-0.6B-Q8_0.gguf` from [Qwen/Qwen3-Embedding-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) (about 640 MB). It is loaded only while it ranks the lines and freed right after, so it holds no GPU memory between requests. Another question about the same document reuses the vectors of its lines. On the CPU one ranking takes tens of seconds, so use it with a GPU.
+
+~~~sh
+./shino-engine chat .photon/model.photon --device gpu --selector Qwen3-Embedding-0.6B-Q8_0.gguf
+~~~
+
+On the GPU, 48 questions asked about events in work logs in other words than the logs used. "No meaning ranking" is the earlier behavior, without word vectors.
+
+| Document | Mode | Correct | First token |
+| --- | --- | --- | --- |
+| 300 lines (about 6,900 tokens) | Original model (full context) | 44/48 | about 7.2 s |
+| 〃 | `--exact-tokens 1024` (the CPU default), no meaning ranking → word vectors | 18/48 → 31/48 | about 1.7 s |
+| 〃 | `--exact-tokens 2048`, no meaning ranking → word vectors | 32/48 → 41/48 | about 2.8 s |
+| 〃 | `--exact-tokens 2048 --selector ...` | 46/48 | about 3.1 s |
+| 1,000 lines (about 22,000 tokens) | Original model (full context) | 42/48 | about 27.7 s |
+| 〃 | Default (`--exact-tokens 8192`), no meaning ranking → word vectors | 37/48 → 44/48 | about 10.5 s |
+| 〃 | Default with `--selector ...` | 46/48 | about 10.8 s |
+
+On the 20 of the 30 questions above with about 8,000 and 16,000 tokens (`--exact-tokens 2048` and `4096`), neither word vectors nor `--selector` changed the score.
+
+### Questions written before the document
+
+In an input longer than `--exact-tokens`, when the last paragraph does not read as a question or request (no "?", "please", "ください" and the like) and the first paragraph does, the first paragraph (through its first blank line, at most 128 tokens) is taken as the question. It stays exact and is repeated at the end of the input, because a question far above the end of a long document is easily lost.
+
+| Document (question first) | Mode | Correct | First token |
+| --- | --- | --- | --- |
+| 300 lines, `--exact-tokens 2048` | Original model (full context) | 44/48 | about 7.0 s |
+| 〃 | Before → after repeating the question (no meaning ranking) | 31/48 → 32/48 | about 2.7 s |
+| 〃 | Default (word vectors) | 42/48 | about 2.8 s |
+| 〃 | With `--selector`, before → after | 45/48 → 47/48 | about 3.1 s |
+| 700 lines (about 15,500 tokens), default | Original model (full context) | 36/48 | about 18.6 s |
+| 〃 | Before → after repeating the question (no meaning ranking) | 38/48 → 45/48 | about 10.0 s |
+| 〃 | Default (word vectors) | 48/48 | about 10.1 s |
+| 〃 | With `--selector`, before → after | 38/48 → 47/48 | about 10.5 s |
+
 ## Select a GGUF and convert it to `.photon`
 
 1. Run `./shino-engine` in a terminal.
@@ -125,8 +191,10 @@ On first launch, the engine verifies the weights and extracts them to `.photon/b
 | `--output-dir ./models` | Set the conversion output directory |
 | `--sidecar hierarchy.gguf` | Choose hierarchy weights for conversion |
 | `chat ... --prompt "Hello" --max-tokens 128` | Generate one reply and exit |
-| `chat ... --device cpu` / `--device cuda` | Select the inference device |
+| `chat ... --device cpu` / `--device gpu` / `--device cuda` | Select the inference device (`gpu` uses CUDA or Vulkan) |
 | `chat ... --threads 4 --context 8192` | Set CPU threads and the context limit |
+| `chat ... --exact-tokens 8192` | Read prompts up to this length in full, and keep this many of a longer prompt's own tokens (default 8192 on a GPU, 1024 on the CPU; `0` turns it off) |
+| `chat ... --selector Qwen3-Embedding-0.6B-Q8_0.gguf` | In a long prompt, rank the lines closest in meaning to the question with a small embedding model instead of the default word vectors (optional, for a GPU) |
 | `chat ... --bundle-cache ./cache` | Choose an extraction cache |
 | `python3 converter.py inspect model.gguf` | Show the GGUF architecture and tensor metadata |
 | `/clear` | Clear the current chat history |

@@ -331,7 +331,7 @@ def main():
     start=commands.add_parser("run",help="Generate from stdin using a .photon file")
     start.add_argument("bundle",type=Path)
     start.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
-    start.add_argument("--device",choices=("cpu","cuda"),default="cpu")
+    start.add_argument("--device",choices=("cpu","cuda","gpu"),default="cpu")
     start.add_argument("--threads",type=int,default=4)
     start.add_argument("--max-tokens",type=int,default=128)
     args=parser.parse_args()
