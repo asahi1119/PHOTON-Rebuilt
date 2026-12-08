@@ -1,5 +1,9 @@
 # PHOTON Rebuilt
 
+> **改変版です。** このリポジトリは、kiyo2010 氏の [PHOTON Rebuilt](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver) を改変したものです。元のプロジェクトではありません。kiyo2010 氏、富士通株式会社、PHOTON研究の著者のいずれからも承認を受けていません。変更点はコミット履歴にあります。
+>
+> 検証結果のまとめ：[PHOTONを個人のPCで試した結果](reports/photon-home-pc-results.ja.md)
+
 本再構築実装は、富士通人工知能研究所の市川佑馬博士より、**非商用かつ無償での利用に限る**条件で公開の許可をいただいています。
 
 PHOTON Rebuiltは、PHOTONの公開論文を参考にした独自実装です。  

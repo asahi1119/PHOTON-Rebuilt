@@ -1,5 +1,9 @@
 # PHOTON Rebuilt
 
+> **Modified version.** This repository is a modified version of [PHOTON Rebuilt](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver) by kiyo2010. It is not the original project, and it is not endorsed by kiyo2010, Fujitsu Limited, or the authors of the PHOTON research. The changes are in the commit history.
+>
+> Report (Japanese): [Trying PHOTON on a home PC](reports/photon-home-pc-results.ja.md).
+
 Dr. Yuma Ichikawa of Fujitsu's Artificial Intelligence Research Institute granted permission to publish this independent implementation for **noncommercial, no-fee use only**.
 
 PHOTON Rebuilt was independently implemented using the published PHOTON paper as a reference.  

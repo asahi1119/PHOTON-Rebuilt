@@ -1,5 +1,9 @@
 # PHOTON Rebuilt
 
+> **修改版。** 本仓库是 kiyo2010 的 [PHOTON Rebuilt](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver) 的修改版本，并非原项目，也未获得 kiyo2010、富士通株式会社或 PHOTON 研究作者的认可。修改内容见提交历史。
+>
+> 验证报告（日语）：[在个人电脑上试用 PHOTON 的结果](reports/photon-home-pc-results.ja.md)
+
 本项目的独立重建实现获得了富士通人工智能研究所市川佑馬（Yuma Ichikawa）博士的公开许可，**仅限非商业且免费的使用**。
 
 PHOTON Rebuilt 是参考公开发表的 PHOTON 论文独立实现的项目。  
