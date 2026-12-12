@@ -5,15 +5,19 @@ Dr. Yuma Ichikawa of Fujitsu's Artificial Intelligence Research Institute grante
 PHOTON Rebuilt was independently implemented using the published PHOTON paper as a reference.  
 This is an unofficial implementation, not an official Fujitsu project.
 
-[日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md)
+[日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Credits](CREDITS.md)
 
 PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for local inference with PHOTON HierGen. **Shino Engine** is the runtime that runs these bundles. A bundle contains the original model weights, hierarchy weights, and runtime configuration. The original weights are stored byte for byte.
 
-## α1.1 (experimental)
+## α1.2 (experimental)
+
+New in α1.2: Windows CUDA builds (verified by the contributor on Windows 11 ARM64; Windows x64 is not yet verified). See the [Windows setup](#windows-arm64-vulkan-and-cuda-setup) and [changelog](CHANGELOG.md).
+
+New in α1.1.1: Apple Silicon CPU builds, Windows ARM64 and Vulkan support, and calibration and diagnostic updates. See the [changelog](CHANGELOG.md).
 
 New in α1.1: Linux CUDA inference for the public Inkling `.photon` sample. See the [CUDA setup guide](CUDA.md).
 
-This is an experimental version. Correct operation is not guaranteed.
+This is an experimental version. You may encounter bugs.
 
 Known issues:
 
@@ -52,6 +56,30 @@ The Linux CPU recipe uses publicly available llama.cpp sources. The [specialized
 
 For the public Inkling sample, build the backend from public sources with the [Linux CUDA setup guide](CUDA.md).
 
+## macOS setup (Apple Silicon CPU)
+
+Install the Xcode Command Line Tools, CMake 3.20 or later, and Python 3.11 or later.
+Follow the Linux setup through the installation of `../llama.cpp/gguf-py` to
+prepare the virtual environment and the pinned llama.cpp source. Then build
+the CPU worker from that source with:
+
+~~~sh
+python build.py --llama-source ../llama.cpp
+~~~
+
+This produces `.build/photon-core` for conversion and chat.
+
+To opt in to llama.cpp Metal offload on Apple Silicon, build a separate worker
+and select it when running an existing bundle:
+
+~~~sh
+python build.py --llama-source ../llama.cpp --metal --output .build/photon-core-metal
+./shino-engine chat model.photon --worker .build/photon-core-metal --device gpu
+~~~
+
+The default build and device remain CPU. Metal availability does not guarantee
+that a particular GGUF and hierarchy sidecar will work.
+
 ## Windows x64 setup (CPU)
 
 Install Python 3.12 with the `py` launcher, Git, CMake 3.20 or later, and Visual Studio Build Tools with the Desktop development with C++ workload. In PowerShell, clone the repository and build the same native worker for Windows.
@@ -77,16 +105,29 @@ For the Linux examples below, replace `./shino-engine` with `py -3.12 .\shino-en
 
 Install PyTorch and Transformers only for the Torch calibration backend. The native backend and prebuilt bundles use the base dependencies above.
 
-## Windows x64 GPU inference (Vulkan)
+## Windows ARM64, Vulkan, and CUDA setup
 
-If the GPU driver supports Vulkan, build with `--vulkan` to run inference on the GPU. This was tested with MSYS2 UCRT64 GCC. Install `mingw-w64-ucrt-x86_64-vulkan-headers`, `mingw-w64-ucrt-x86_64-vulkan-loader` and `mingw-w64-ucrt-x86_64-shaderc` first. When `VULKAN_SDK` is not set and `glslc` is on PATH, the build uses that UCRT64 prefix.
+On Windows on ARM, install the ARM64 builds of Python 3.12 and CMake, and Visual Studio Build Tools with the C++ ARM64 build tools; `build.py` builds the worker for the architecture of the Python that runs it. To run on a GPU through Vulkan, also install the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) and add `--vulkan`. Keep the checkout at a short path such as `C:\src\PHOTON-Rebuilt`: the Vulkan build's nested paths approach Windows' 260-character limit.
 
 ~~~powershell
 py -3.12 .\build.py --llama-source ..\llama.cpp --vulkan
 py -3.12 .\shino-engine chat .\.photon\model.photon --device gpu
 ~~~
 
-On an RTX 4070 (12 GB) with a Ryzen 7 5700X, Qwen3.8 27B IQ2_S generated about 36 tokens per second instead of about 3 on the CPU. With a 2,266-token input, the first token took about 2.4 seconds instead of 142 with full-context inference, and about 0.6 seconds instead of 6.9 with PHOTON inference. The first start can spend about a minute preparing GPU shaders.
+`--device gpu` takes a CUDA GPU first and otherwise the first other GPU that llama.cpp finds, integrated ones included; `--device cuda` takes a CUDA GPU only. On a laptop with Modern Standby, Windows moves the GPU's memory to system memory when the screen turns off, so keep the screen on while the model runs on the GPU.
+
+The public Inkling sample ran this way on an NVIDIA RTX Spark N1X (Windows 11 ARM64, Vulkan SDK 1.4.363.0) with 49/49 layers on the GPU. This is a startup and generation check, not a speed or model-quality benchmark.
+
+MSYS2 UCRT64 GCC (above) can build the Vulkan worker too. Instead of the Vulkan SDK, install `mingw-w64-ucrt-x86_64-vulkan-headers`, `mingw-w64-ucrt-x86_64-vulkan-loader` and `mingw-w64-ucrt-x86_64-shaderc`. When `VULKAN_SDK` is not set and `glslc` is on PATH, the build uses that UCRT64 prefix. This way also builds in a path with Japanese characters. On an RTX 4070 (12 GB) with a Ryzen 7 5700X (Windows 11 x64), Qwen3.8 27B IQ2_S generated about 36 tokens per second instead of about 3 on the CPU. With a 2,266-token input, the first token took about 2.4 seconds instead of 142 with full-context inference, and about 0.6 seconds instead of 6.9 with PHOTON inference. The first start can spend about a minute preparing GPU shaders.
+
+To run on an NVIDIA GPU through CUDA instead, install the [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) after Visual Studio Build Tools, so that its Visual Studio integration is installed, and add `--cuda`. Windows on ARM needs CUDA Toolkit 13.4 or later; use the `arm64` installer. Open a new terminal after the install so that the `CUDA_PATH` variables are set. On ARM64, the build compiles the CUDA kernels for the GPU it finds; this takes several minutes.
+
+~~~powershell
+py -3.12 .\build.py --llama-source ..\llama.cpp --cuda
+py -3.12 .\shino-engine chat .\.photon\model.photon --device cuda
+~~~
+
+The worker loads the CUDA runtime and cuBLAS DLLs from `PATH`, where the CUDA Toolkit installer puts them. On the same RTX Spark N1X with CUDA Toolkit 13.5.1, the public Inkling sample ran with 49/49 layers on the GPU and generated about 49 tokens per second, against about 34 with Vulkan.
 
 ## Read long documents (`--exact-tokens`)
 
@@ -165,6 +206,14 @@ Keep all parts of a split GGUF in the same directory and select any part. The co
 
 The converter checks the model's native token and latent input paths. For models with token-dependent layer inputs, it uses the backend's continuous latent path for the hierarchy and native token IDs for text. Matching hierarchy weights are verified by SHA-256. If no matching weights are available, the converter calibrates the sidecar with PyTorch or the native backend while keeping the base model fixed. For automatic backend selection use `--calibration-backend auto`. On a CUDA-enabled build, use `--calibration-device cuda` to run calibration on the GPU. Conversion ends after saving the bundle.
 
+To check a new architecture before conversion, use the worker built above:
+
+```sh
+.build/photon-core check-portable "/path/to/model.gguf"
+```
+
+Use an unsplit GGUF for this check. It loads the model on the CPU and checks its native token and continuous-input paths without training or writing a bundle. A successful check is not a model-quality result. `converter.py inspect` only reads GGUF metadata; an embedding tensor in that report does not prove the native check will pass.
+
 ## Start the engine
 
 Pass the resulting file to `chat`. You can use the same command with an existing `.photon` file.
@@ -191,7 +240,7 @@ On first launch, the engine verifies the weights and extracts them to `.photon/b
 | `--output-dir ./models` | Set the conversion output directory |
 | `--sidecar hierarchy.gguf` | Choose hierarchy weights for conversion |
 | `chat ... --prompt "Hello" --max-tokens 128` | Generate one reply and exit |
-| `chat ... --device cpu` / `--device gpu` / `--device cuda` | Select the inference device (`gpu` uses CUDA or Vulkan) |
+| `chat ... --device cpu` / `--device cuda` / `--device gpu` | Select the inference device (`gpu`: CUDA, else another GPU such as Vulkan) |
 | `chat ... --threads 4 --context 8192` | Set CPU threads and the context limit |
 | `chat ... --exact-tokens 8192` | Read prompts up to this length in full, and keep this many of a longer prompt's own tokens (default 8192 on a GPU, 1024 on the CPU; `0` turns it off) |
 | `chat ... --selector Qwen3-Embedding-0.6B-Q8_0.gguf` | In a long prompt, rank the lines closest in meaning to the question with a small embedding model instead of the default word vectors (optional, for a GPU) |

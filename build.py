@@ -3,7 +3,9 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import platform
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parent
 
@@ -15,13 +17,19 @@ def main():
     layout.add_argument("--engine",type=Path,help="ShinoEngine directory")
     parser.add_argument("--llama-lib",type=Path,help="Directory containing the llama.cpp shared libraries")
     parser.add_argument("--cuda-lib",type=Path,help="Optional CUDA library directory")
-    parser.add_argument("--vulkan",action="store_true",
-                        help="Windows: also build llama.cpp's Vulkan backend for --device gpu")
+    gpu=parser.add_mutually_exclusive_group()
+    gpu.add_argument("--vulkan",action="store_true",help="Windows: build the worker with llama.cpp's Vulkan backend")
+    gpu.add_argument("--cuda",action="store_true",help="Windows: build the worker with llama.cpp's CUDA backend (CUDA Toolkit required)")
+    gpu.add_argument("--metal",action="store_true",help="Apple Silicon: build with llama.cpp Metal offload")
     native_name="photon-core.exe" if os.name=="nt" else "photon-core"
     parser.add_argument("--output",type=Path,default=ROOT/".build"/native_name)
     args=parser.parse_args()
+    if args.metal and (sys.platform!="darwin" or platform.machine().lower()!="arm64"):
+        parser.error("--metal requires Apple Silicon macOS")
     if args.vulkan and os.name!="nt":
-        parser.error("--vulkan applies to the Windows CMake build")
+        parser.error("--vulkan is for the Windows build; elsewhere build llama.cpp with GGML_VULKAN=ON")
+    if args.cuda and os.name!="nt":
+        parser.error("--cuda is for the Windows build; on Linux follow CUDA.md and pass --cuda-lib")
     if args.llama_source is not None:
         headers=args.llama_source.resolve()
         library=args.llama_lib or headers/"build/bin"
@@ -35,34 +43,46 @@ def main():
     cuda=cuda.resolve() if cuda is not None else None
     binary=args.output.resolve()
     binary.parent.mkdir(parents=True,exist_ok=True)
-    if os.name=="nt":
+    if os.name=="nt" or sys.platform=="darwin":
         if args.llama_lib is not None or args.cuda_lib is not None:
-            parser.error("the Windows build uses the llama.cpp source via CMake")
-        if binary.suffix.lower()!=".exe":
-            parser.error("Windows output must be an .exe file")
-        # The Vulkan build needs the Vulkan headers, loader and glslc, and
-        # the program then needs the GPU driver's vulkan-1.dll to start.
-        build_dir=ROOT/(".build/windows-vulkan" if args.vulkan else ".build/windows")
-        generator=os.environ.get("CMAKE_GENERATOR", "")
-        platform=["-A","x64"] if not generator or generator.startswith("Visual Studio ") else []
-        vulkan=[]
-        if args.vulkan and "VULKAN_SDK" not in os.environ and (glslc:=shutil.which("glslc")):
-            # Without the LunarG SDK, use the toolchain prefix that provides
-            # glslc, such as MSYS2 UCRT64 with its vulkan-devel and shaderc packages.
-            vulkan=[f"-DCMAKE_PREFIX_PATH={Path(glslc).resolve().parent.parent}"]
+            parser.error("the Windows and macOS builds use the llama.cpp source via CMake")
+        if os.name=="nt":
+            if binary.suffix.lower()!=".exe":
+                parser.error("Windows output must be an .exe file")
+            # Build for the machine Python runs on: x64, or ARM64 (where MSVC's ggml-cpu needs GGML_NATIVE).
+            arm64=platform.machine().upper() in ("ARM64","AARCH64")
+            build_dir=ROOT/".build"/("vk" if args.vulkan else "cuda" if args.cuda else "windows")
+            platform_options=[f"-DGGML_VULKAN={'ON' if args.vulkan else 'OFF'}",f"-DGGML_CUDA={'ON' if args.cuda else 'OFF'}"]
+            generator=os.environ.get("CMAKE_GENERATOR","")
+            if not generator or generator.startswith("Visual Studio "):
+                # Vulkan's shader generator builds in a nested CMake project whose deepest paths are
+                # about 180 characters below the build directory, and MSBuild stops at 260.
+                if args.vulkan and len(str(build_dir))>80:
+                    parser.error(f"move the checkout to a shorter path: {build_dir} is too long for the Vulkan build")
+                platform_options+=["-A","ARM64" if arm64 else "x64",f"-DGGML_NATIVE={'ON' if arm64 else 'OFF'}"]
+            # Other generators, such as Ninja with MSYS2 UCRT64 GCC, keep llama.cpp's
+            # default of optimizing for this machine.
+            if args.vulkan and "VULKAN_SDK" not in os.environ and (glslc:=shutil.which("glslc")):
+                # Without the LunarG SDK, use the toolchain prefix that provides
+                # glslc, such as MSYS2 UCRT64 with its vulkan-devel and shaderc packages.
+                platform_options.append(f"-DCMAKE_PREFIX_PATH={Path(glslc).resolve().parent.parent}")
+            # Link inside the build directory, so Ninja can use a relative path even when
+            # the checkout's path has Japanese characters, and copy the result.
+            worker_dir,worker_name=build_dir,"photon-core"
+        else:
+            build_dir=ROOT/".build"/("macos-metal" if args.metal else "macos")
+            platform_options=[f"-DGGML_METAL={'ON' if args.metal else 'OFF'}","-DGGML_BLAS=OFF","-DGGML_CUDA=OFF"]
+            worker_dir,worker_name=binary.parent,binary.name
         subprocess.run([
-            "cmake","-S",str(ROOT),"-B",str(build_dir),*platform,
-            "-DCMAKE_BUILD_TYPE=Release","-DBUILD_SHARED_LIBS=OFF","-DGGML_CUDA=OFF",
-            f"-DGGML_VULKAN={'ON' if args.vulkan else 'OFF'}",*vulkan,
-            f"-DSHINO_LLAMA_SOURCE={headers}",f"-DSHINO_WORKER_DIR={build_dir}",
-            "-DSHINO_WORKER_NAME=photon-core",
+            "cmake","-S",str(ROOT),"-B",str(build_dir),*platform_options,
+            "-DCMAKE_BUILD_TYPE=Release","-DBUILD_SHARED_LIBS=OFF",
+            f"-DSHINO_LLAMA_SOURCE={headers}",f"-DSHINO_WORKER_DIR={worker_dir}",
+            f"-DSHINO_WORKER_NAME={worker_name}",
         ],check=True)
         subprocess.run(["cmake","--build",str(build_dir),"--config","Release",
                         "--target","photon-core","--parallel"],check=True)
-        # Keep the linker's output inside the build directory so Ninja can use a relative path.
-        built_worker=build_dir/native_name
-        if built_worker != binary:
-            shutil.copy2(built_worker,binary)
+        if os.name=="nt" and build_dir/native_name!=binary:
+            shutil.copy2(build_dir/native_name,binary)
         return
     if not (headers/"include/llama.h").is_file() or not (library/"libllama.so").is_file():
         parser.error("specify the matching llama.cpp checkout and shared build with --llama-source and --llama-lib")

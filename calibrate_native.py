@@ -1,5 +1,4 @@
 """Calibrate HierGen pooling and prefix gains through the native quantized model."""
-import itertools
 import json
 import math
 import os
@@ -26,7 +25,8 @@ def train(args, source, source_sha, output):
     validation = tokenize(args.worker, source, eval_rows, args.calibration_max_tokens, chunk)
     table = next(tensor for tensor in GGUFReader(source).tensors if tensor.name == "token_embd.weight")
     width = int(table.shape[0])
-    sample = dequantize(table.data[:512], table.tensor_type)
+    indices = np.linspace(0, len(table.data) - 1, min(512, len(table.data)), dtype=np.int64)
+    sample = dequantize(table.data[indices], table.tensor_type)
     scale = math.sqrt(float(np.mean(np.square(sample, dtype=np.float64))))
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("invalid input embedding scale")
@@ -34,6 +34,7 @@ def train(args, source, source_sha, output):
     config = {"chunk_size": chunk, "prefix_tokens": prefix, "rank": rank,
               "prompt_tail_tokens": args.tail, "training_steps": args.steps}
     positions = np.linspace(-1, 1, chunk, dtype=np.float32)
+    slots = np.arange(prefix - 1, -1, -1, dtype=np.float32)
     tensors = {
         "chunk_down": np.zeros((rank, 4 * width), dtype=np.float32),
         "chunk_up": np.zeros((width, rank), dtype=np.float32),
@@ -43,12 +44,14 @@ def train(args, source, source_sha, output):
         "embedding_rms": np.array([scale], dtype=np.float32),
     }
 
-    def parameters(slope, gain):
-        weights = np.exp(positions * slope)
+    def parameters(slope, gain, taper=1.0):
+        logits = positions * slope
+        weights = np.exp(logits - logits.max())
+        gates = (gain * np.power(taper, slots))[:, None]
         return {
             **tensors,
             "chunk_weights": weights / weights.sum(dtype=np.float64),
-            "converter_gate": np.full((prefix, width), gain, dtype=np.float32),
+            "converter_gate": np.broadcast_to(gates, (prefix, width)).astype(np.float32),
         }
 
     if args.calibration_device not in {"cpu", "cuda", "gpu"}:
@@ -80,17 +83,45 @@ def train(args, source, source_sha, output):
                     raise ValueError(result["error"])
                 return result["nll"]
 
-            point = (0.0, 1.0)
+            baseline = (0.0, 1.0, 1.0)
+            point = baseline
             try:
-                before = score(point, validation)
-                for step, row in zip(range(args.steps), itertools.cycle(training)):
-                    slope, gain = point
-                    if step % 2 == 0:
-                        candidates = (point, (slope - 0.35, gain), (slope + 0.35, gain))
-                    else:
-                        candidates = (point, (slope, max(0.1, gain - 0.15)), (slope, gain + 0.15))
-                    point = min(candidates, key=lambda candidate: score(candidate, [row]))
-                after = score(point, validation)
+                before = score(baseline, validation)
+                if not math.isfinite(before):
+                    raise ValueError("non-finite held-out calibration metric")
+                probe_gains = (0.2, 1.0) if args.steps == 1 else (0.05, 0.2, 0.5, 1.0)
+                best_train = math.inf
+                for gain in probe_gains:
+                    candidate = (0.0, gain, 1.0)
+                    loss = score(candidate, training)
+                    if loss < best_train:
+                        point, best_train = candidate, loss
+                bounds = ((-4.0, 4.0), (0.01, 2.0), (0.25, 1.0))
+                deltas = [0.7, max(0.04, 0.5 * point[1]), 0.25]
+                for step in range(args.steps - 1):
+                    axis = step % 3
+                    lo, hi = bounds[axis]
+                    delta = deltas[axis]
+                    if delta < 1e-3:
+                        continue
+                    base = point
+                    improved = False
+                    for sign in (-1.0, 1.0):
+                        value = min(hi, max(lo, base[axis] + sign * delta))
+                        if abs(value - base[axis]) < 1e-6:
+                            continue
+                        candidate = base[:axis] + (value,) + base[axis + 1:]
+                        loss = score(candidate, training)
+                        if loss < best_train:
+                            point, best_train, improved = candidate, loss, True
+                    if not improved:
+                        deltas[axis] *= 0.5
+                if point == baseline:
+                    after = before
+                else:
+                    after = score(point, validation)
+                    if not math.isfinite(after) or after > before:
+                        point, after = baseline, before
             finally:
                 engine.stdin.close()
                 try:
@@ -99,9 +130,9 @@ def train(args, source, source_sha, output):
                     engine.kill()
                     engine.wait()
     audit = {"backend": "native", "device": args.calibration_device, "train_examples": len(training),
-             "validation_examples": len(validation), "train_examples_used": min(args.steps, len(training)),
+             "validation_examples": len(validation), "train_examples_used": len(training),
              "validation_nll_initial": before, "validation_nll_final": after,
-             "pooling_slope": point[0], "prefix_gain": point[1],
+             "pooling_slope": point[0], "prefix_gain": point[1], "prefix_taper": point[2],
              "train_sha256": digest(args.train), "validation_sha256": digest(args.validation)}
     write_sidecar(output, source_sha, config, audit, parameters(*point))
     return audit

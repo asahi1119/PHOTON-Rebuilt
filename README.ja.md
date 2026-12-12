@@ -5,15 +5,19 @@
 PHOTON Rebuiltは、PHOTONの公開論文を参考にした独自実装です。  
 これは富士通の公式ではなく、“非公式”です。
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [更新履歴](CHANGELOG.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [更新履歴](CHANGELOG.md) · [クレジット](CREDITS.md)
 
 PHOTON Rebuiltは、対応するGGUFテキストモデルを `.photon` に変換し、PHOTON HierGenでローカル推論を行うプロジェクトです。**Shino Engine** は、`.photon` を実行するランタイムです。元モデルの重み、階層追加重み、実行設定を一つのファイルに収録します。元の重みはバイト単位でそのまま格納します。
 
-## α1.1（試験版）
+## α1.2（試験版）
+
+α1.2ではWindowsのCUDAビルドに対応しました。投稿者がWindows 11 ARM64で確認済みで、Windows x64は未検証です。詳しくは[更新履歴](CHANGELOG.md)をご覧ください。
+
+α1.1.1では、Apple SiliconのCPUビルド、Windows ARM64・Vulkan対応、校正の修正と診断テストを追加しました。詳しくは[更新履歴](CHANGELOG.md)をご覧ください。
 
 α1.1では、公開Inklingサンプル（`.photon`）をLinux上でCUDA推論できるようになりました。[CUDAセットアップ](CUDA.md)をご覧ください。
 
-これは試験版です。動作は保証しません。
+これは試験版です。不具合が発生する可能性があります。
 
 現在、以下の不具合を確認しています。
 
@@ -52,6 +56,23 @@ LinuxのCPU版は公開されているllama.cppからビルドできます。[�
 
 公開サンプル用バックエンドは、[Linux CUDAセットアップ](CUDA.md)の手順で公開ソースからビルドできます。
 
+## macOSでの準備（Apple Silicon CPU）
+
+Xcode Command Line Tools、CMake 3.20以降、Python 3.11以降を用意します。LinuxのCPU手順にある `python -m pip install ../llama.cpp/gguf-py` までを実行し、仮想環境と指定リビジョンのllama.cppを準備します。次のコマンドで、変換とチャットに使うCPUワーカー `.build/photon-core` をビルドします。
+
+~~~sh
+python build.py --llama-source ../llama.cpp
+~~~
+
+Apple SiliconでMetalを使う場合は、CPU版とは別のワーカーをビルドし、既存の `.photon` モデルを開くときに指定します。
+
+~~~sh
+python build.py --llama-source ../llama.cpp --metal --output .build/photon-core-metal
+./shino-engine chat model.photon --worker .build/photon-core-metal --device gpu
+~~~
+
+既定のビルドと実行デバイスはCPUのままです。Metalが利用できても、すべてのGGUFと階層追加重みの組み合わせで動作するとは限りません。
+
 ## Windows x64での準備（CPU）
 
 Python 3.12と `py` ランチャー、Git、CMake 3.20以降、Visual Studio Build Toolsの「C++によるデスクトップ開発」をインストールします。PowerShellでリポジトリを取得し、Windows用のネイティブワーカーをビルドします。
@@ -79,16 +100,29 @@ py -3.12 .\shino-engine chat .\.photon\model.photon --device cpu
 
 PyTorchとTransformersは、PyTorchによる校正を使う場合にインストールしてください。ネイティブ校正と変換済みバンドルは上の基本依存関係で動作します。
 
-## Windows x64でGPUを使う（Vulkan）
+## Windows ARM64、Vulkan、CUDAでの準備
 
-GPUドライバーがVulkanに対応していれば、`--vulkan` を付けてビルドするとGPUで推論できます。MSYS2 UCRT64のGCCで確認しました。事前に `mingw-w64-ucrt-x86_64-vulkan-headers`、`mingw-w64-ucrt-x86_64-vulkan-loader`、`mingw-w64-ucrt-x86_64-shaderc` を入れておきます。`VULKAN_SDK` が未設定で `glslc` がPATHにあれば、そのUCRT64を自動で参照します。
+Windows on ARMでは、Python 3.12とCMakeのARM64版、Visual Studio Build ToolsのC++ ARM64ビルドツールをインストールします。`build.py` は、実行したPythonと同じアーキテクチャ向けにワーカーをビルドします。VulkanでGPUを使う場合は、[Vulkan SDK](https://vulkan.lunarg.com/sdk/home)もインストールし、`--vulkan` を付けます。Vulkan版のビルドは入れ子になったパスがWindowsの260文字の上限に近づくため、`C:\src\PHOTON-Rebuilt` のような短い場所に取得してください。
 
 ~~~powershell
 py -3.12 .\build.py --llama-source ..\llama.cpp --vulkan
 py -3.12 .\shino-engine chat .\.photon\model.photon --device gpu
 ~~~
 
-RTX 4070（12 GB）とRyzen 7 5700Xで、Qwen3.8 27B IQ2_Sの生成速度はCPUの約3トークン/秒から約36トークン/秒になりました。2,266トークンの入力では、通常推論の最初のトークンまでが約142秒から約2.4秒、PHOTON推論では約6.9秒から約0.6秒です。初めて起動したときは、GPU用シェーダーの準備に1分ほどかかることがあります。
+`--device gpu` はCUDAのGPUを優先し、なければllama.cppが最初に見つけたほかのGPU（内蔵GPUを含む）を使います。`--device cuda` はCUDAのGPUだけを使います。モダンスタンバイ対応のノートPCでは、画面が消えるとWindowsがGPUのメモリをシステムメモリへ移すため、GPUで動かしている間は画面を消さないでください。
+
+公開Inklingサンプルは、この手順でNVIDIA RTX Spark N1X（Windows 11 ARM64、Vulkan SDK 1.4.363.0）上で49/49層をGPUに載せて動作しました。これは起動と生成の確認で、速度やモデル品質のベンチマークではありません。
+
+MSYS2 UCRT64のGCC（上記）でもVulkan版をビルドできます。その場合はVulkan SDKの代わりに `mingw-w64-ucrt-x86_64-vulkan-headers`、`mingw-w64-ucrt-x86_64-vulkan-loader`、`mingw-w64-ucrt-x86_64-shaderc` を入れておきます。`VULKAN_SDK` が未設定で `glslc` がPATHにあれば、そのUCRT64を自動で参照します。この方法では、日本語を含む場所でもビルドできました。RTX 4070（12 GB）とRyzen 7 5700X（Windows 11 x64）で、Qwen3.8 27B IQ2_Sの生成速度はCPUの約3トークン/秒から約36トークン/秒になりました。2,266トークンの入力では、通常推論の最初のトークンまでが約142秒から約2.4秒、PHOTON推論では約6.9秒から約0.6秒です。初めて起動したときは、GPU用シェーダーの準備に1分ほどかかることがあります。
+
+代わりにCUDAでNVIDIAのGPUを使う場合は、Visual Studio Build Toolsの後に[CUDA Toolkit](https://developer.nvidia.com/cuda-downloads)をインストールし（Visual Studioとの連携も入ります）、`--cuda` を付けます。Windows on ARMではCUDA Toolkit 13.4以降の `arm64` 版のインストーラーを使います。インストール後は、`CUDA_PATH` などの環境変数が入るように新しいターミナルを開いてください。ARM64では見つかったGPU向けにCUDAのカーネルをコンパイルするため、ビルドに数分かかります。
+
+~~~powershell
+py -3.12 .\build.py --llama-source ..\llama.cpp --cuda
+py -3.12 .\shino-engine chat .\.photon\model.photon --device cuda
+~~~
+
+ワーカーはCUDAランタイムとcuBLASのDLLを `PATH` から読み込みます（CUDA Toolkitのインストーラーが `PATH` に追加します）。同じRTX Spark N1XとCUDA Toolkit 13.5.1で、公開Inklingサンプルは49/49層をGPUに載せて動作し、生成は毎秒約49トークンでした（Vulkanでは約34トークン）。
 
 ## 長い文章を読む（`--exact-tokens`）
 
@@ -167,6 +201,14 @@ PHOTONは長い入力を64トークンごとの要約にして速く読みます
 
 変換器は、モデルが通常のトークン入力と連続潜在ベクトルの入力を処理できることを確認します。トークンIDに依存する層を持つモデルでは、階層にはバックエンドの連続潜在経路を使い、原文と生成にはトークンIDを使います。階層追加重みは元のGGUFのSHA-256で照合します。一致する重みがなければ、元の重みを固定したまま追加重みをPyTorchまたはネイティブバックエンドで校正します。自動選択は `--calibration-backend auto`、CUDA対応ビルドでのGPU校正は `--calibration-device cuda` です。変換は `.photon` の保存で終了します。
 
+変換前に新しいモデルアーキテクチャとの互換性を確認するには、上でビルドしたワーカーを使います。
+
+```sh
+.build/photon-core check-portable "/path/to/model.gguf"
+```
+
+この確認には分割されていないGGUFを使います。モデルをCPUに読み込み、通常のトークン入力と連続潜在ベクトル入力の両方を検査します。追加学習や `.photon` の書き出しは行いません。通過しても推論精度を保証するものではありません。`converter.py inspect` はメタデータのみを読むため、埋め込みテンソルが表示されても、この確認を通るとは限りません。
+
 ## エンジンを起動する
 
 手順どおりに対話式で変換した場合は、生成されたファイルを `chat` に渡します。配布済みの `.photon` ファイルも同じコマンドで開けます。
@@ -193,7 +235,7 @@ PHOTONは長い入力を64トークンごとの要約にして速く読みます
 | `--output-dir ./models` | 変換後のファイルの保存先を指定 |
 | `--sidecar hierarchy.gguf` | 変換に使う階層追加重みを指定 |
 | `chat ... --prompt "こんにちは" --max-tokens 128` | 1回だけ応答を生成して終了 |
-| `chat ... --device cpu` / `--device gpu` / `--device cuda` | 推論デバイスを選択（`gpu` はCUDAまたはVulkan） |
+| `chat ... --device cpu` / `--device cuda` / `--device gpu` | 推論デバイスを選択（`gpu`: CUDA、なければVulkanなどほかのGPU） |
 | `chat ... --threads 4 --context 8192` | CPUスレッド数とコンテキスト長の上限を指定 |
 | `chat ... --exact-tokens 8192` | この長さまでの入力は圧縮せずに全文を読み、より長い入力でもこのトークン数だけ原文を残す（既定はGPUで8192、CPUで1024、`0` で無効） |
 | `chat ... --selector Qwen3-Embedding-0.6B-Q8_0.gguf` | 長い入力で、質問と意味の近い行を、既定の単語ベクトルの代わりに小さな埋め込みモデルで選んで残す（任意、GPU向け） |

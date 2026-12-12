@@ -9,7 +9,7 @@
 - Git, CMake 4.x, Ninja, a C/C++ host toolchain supported by your CUDA Toolkit, and Python 3.11+ with `venv`.
 - An NVIDIA driver and the [CUDA Toolkit](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/) **including development headers** (`nvml.h`) and the cuBLAS development libraries. This recipe was tested with CUDA 13.0.2. Use an NVIDIA-supported toolkit/host combination. On a newer host, if an older toolkit reports `rsqrt`/`rsqrtf` declaration errors, use a toolkit or distribution that supports that combination.
 - The `Inkling2-mini-unlock-PHOTON.photon` file from the [Hugging Face model page](https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON). The first run needs space for an additional unpacked copy of the roughly 17.6 GB bundle.
-- `120a` below is the architecture used in the RTX 5090 test. Other GPUs may require a different architecture value; other GPUs and Windows CUDA are not covered by this validation.
+- `120a` below is the architecture used in the RTX 5090 test. Other GPUs may require a different architecture value; other GPUs are not covered by this validation. For Windows (x64 or ARM64), see the Windows ARM64, Vulkan, and CUDA setup in [README.md](README.md).
 
 ## Build and run / ビルドと起動
 

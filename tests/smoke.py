@@ -10,7 +10,8 @@ import numpy as np
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from converter import digest
+from converter import DEFAULT_WORKER, auto_corpus, digest
+from calibration_data import encode_examples
 from bundle import MAGIC, inspect
 
 
@@ -21,14 +22,14 @@ def write(writer):
     writer.close()
 
 
-def model(path,architecture,split=False):
+def model(path,architecture,split=False,context=1024):
     builder=GGUFWriter(path,architecture,split_max_tensors=5 if split else 0,small_first_shard=split)
     width=32
     head=16
     ffn=64
     tokens=["<unk>","<s>","</s>"] + [f"<0x{i:02X}>" for i in range(256)] + ["▁"]
     size=len(tokens)
-    builder.add_context_length(1024)
+    builder.add_context_length(context)
     builder.add_embedding_length(width)
     builder.add_block_count(1)
     builder.add_feed_forward_length(ffn)
@@ -90,6 +91,21 @@ def test_sidecar(source,path):
     write(writer)
 
 
+def check_calibrated(packaged,cache):
+    calibration=packaged["calibration"]
+    assert np.isfinite(calibration["validation_nll_initial"])
+    assert np.isfinite(calibration["validation_nll_final"])
+    assert calibration["validation_nll_final"]<=calibration["validation_nll_initial"]
+    sidecar=GGUFReader(next(cache.glob("*/hierarchy.gguf")))
+    tensors={tensor.name:tensor.data for tensor in sidecar.tensors}
+    for data in tensors.values():
+        assert np.isfinite(data).all()
+    weights=tensors["photon.chunk_weights"]
+    assert (weights>=0).all() and abs(float(weights.sum(dtype=np.float64))-1.0)<1e-4
+    assert float(tensors["photon.embedding_rms"].reshape(-1)[0])>0
+    assert (tensors["photon.converter_gate"]>0).any()
+
+
 def cmd(*args,input=None,success=True):
     # The worker writes UTF-8 JSON, including text from synthetic models.
     p=subprocess.run([sys.executable,str(ROOT/"converter.py"),*map(str,args)],input=input,
@@ -108,17 +124,23 @@ def main():
             source=case/"base.gguf"
             sidecar=case/"extra.gguf"
             bundle=case/"model.photon"
-            model(source,architecture)
+            # A short context exercises tokenizer-aware sizing of the automatic corpus.
+            model(source,architecture,context=128 if architecture=="qwen2" else 2048)
             test_sidecar(source,sidecar)
             assert json.loads(cmd("inspect",source).stdout)["architecture"]==architecture
             cmd("convert",source,bundle)
             with bundle.open("rb") as stream:
                 original=inspect(stream)[0]["runtime"]
             assert original["source"]["architecture"]==architecture
+            prompt="Read this inventory note and state which package arrived."
+            if architecture=="llama":
+                prompt*=24  # Cross a full batch of 128 coarse states.
             output=json.loads(cmd("run",bundle,"--max-tokens",4,
                 "--bundle-cache",case/"cache",
-                input="Read this inventory note and state which package arrived.").stdout)
+                input=prompt).stdout)
             assert output["mode"]=="hiergen" and output["prefill_chunks"]>1
+            if architecture=="llama":
+                assert output["prefill_chunks"]>128
             assert len(output["tokens"])>0
             hierarchy=original["hierarchy"]
             assert hierarchy["request_tokens"]==32 and hierarchy["retrieval_tokens"]==32
@@ -139,13 +161,14 @@ def main():
             assert packaged["calibration"]["train_examples"]==8
             assert packaged["calibration"]["validation_examples"]==4
             assert "Shino Engine>" not in result.stdout
-            assert list(auto.iterdir())==[packed]
+            assert list(auto.resolve().iterdir())==[packed]
             cache=auto/"unpacked"
             chat=[sys.executable,str(ROOT/"shino-engine"),"chat"]
             p=subprocess.run([*chat,str(packed),
                 "--bundle-cache",str(cache),"--prompt","Read the document.","--max-tokens","4"],
                 text=True,capture_output=True,timeout=60,check=True)
             assert "Shino Engine>" in p.stdout
+            check_calibrated(packaged,cache)
             legacy=case/"model.json"
             legacy.write_text(json.dumps(original))
             for invalid in (source,legacy):
@@ -193,7 +216,9 @@ def main():
             assert tensor.tensor_type==original.tensor_type and np.array_equal(tensor.data, original.data)
         del merged,original_tensors,tensor,original  # Release the GGUF mappings before Windows deletes them.
         with packed.open("rb") as stream:
-            assert inspect(stream)[0]["runtime"]["calibration"]["backend"]=="native"
+            native_runtime=inspect(stream)[0]["runtime"]
+        assert native_runtime["calibration"]["backend"]=="native"
+        check_calibrated(native_runtime,cache)
         shards[1].unlink()
         assert "missing GGUF shard" in cmd("inspect",shards[0],success=False).stderr
         wrong=cases["qwen2"][1]
@@ -211,6 +236,179 @@ def main():
         assert json.loads(cmd("inspect",encoder).stdout)["architecture"]=="clip"
         cmd("convert",encoder,directory/"encoder.photon",success=False)
         assert not (directory/"encoder.photon").exists()
+        check_recall_and_autocorpus(directory)
+
+
+def word_model(path,architecture="qwen2",context=2048):
+    builder=GGUFWriter(path,architecture)
+    width,head,ffn=32,16,64
+    words=[
+        "user","assistant","model","system",
+        "Record","Draft","Final","Status","Item","Note","Log","Entry",
+        "Question","Answer","Summary","Report","Please",
+        "alpha","beta","gamma","delta","omega","falcon","zephyr","quartz",
+        "package","code","active","verified","batch","ready","depot","east",
+        "review","complete","check","passed","archive","synced","routine",
+        "exclude","draft","primary","secondary","beacon","signal","token",
+        "state","confirm","report","using","only","value","values",
+        "from","the","and","for","with","details","about","status","summary",
+        "412","789","111","TX-409","RX-882",
+    ]
+    specials=[
+        "<|message_user|>","<|message_model|>","<|message_tool|>","<|end_message|>","<|content_text|>",
+        "<|im_start|>","<|im_end|>",
+        "<|start_header_id|>","<|end_header_id|>","<|eot_id|>",
+        "<start_of_turn>","<end_of_turn>",
+    ]
+    tokens=["<unk>","<s>","</s>"]+[f"<0x{i:02X}>" for i in range(256)]
+    types=[2,3,3]+[6]*256
+    scores=[0.0,0.0,0.0]+[-100.0]*256
+    seen=set(tokens)
+    def add(tok,typ,score):
+        if tok not in seen:
+            seen.add(tok);tokens.append(tok);types.append(typ);scores.append(score)
+    add("▁",1,-10.0)
+    for ch in [chr(c) for c in range(33,127)]+["\n"]:
+        add(ch,1,-10.0)
+    for sp in specials:
+        add(sp,3,0.0)
+    for word in words:
+        for base in (word,"▁"+word):
+            for k in range(2,len(base)+1):
+                add(base[:k],1,-5.0+0.1*k)
+    size=len(tokens)
+    builder.add_context_length(context)
+    builder.add_embedding_length(width)
+    builder.add_block_count(1)
+    builder.add_feed_forward_length(ffn)
+    builder.add_head_count(2)
+    builder.add_head_count_kv(2)
+    builder.add_rope_dimension_count(head)
+    builder.add_rope_freq_base(10000)
+    builder.add_layer_norm_rms_eps(1e-5)
+    builder.add_tokenizer_model("llama")
+    builder.add_token_list(tokens)
+    builder.add_token_scores(scores)
+    builder.add_token_types(types)
+    builder.add_unk_token_id(0)
+    builder.add_bos_token_id(1)
+    builder.add_eos_token_id(2)
+    builder.add_add_bos_token(True)
+    rng=np.random.default_rng(7)
+    out=rng.normal(0,.025,(size,width)).astype(np.float32)
+    out[2]=0.0  # Keep EOS logit at 0 while non-EOS logits span +-e_i so rollover runs.
+    for i in range(width):
+        out[260+i]=0.0;out[260+i,i]=1.0
+        out[260+width+i]=0.0;out[260+width+i,i]=-1.0
+    for name,shape in {
+        "token_embd.weight":(size,width),
+        "blk.0.attn_q.weight":(width,width),"blk.0.attn_k.weight":(width,width),
+        "blk.0.attn_v.weight":(width,width),"blk.0.attn_output.weight":(width,width),
+        "blk.0.ffn_gate.weight":(ffn,width),"blk.0.ffn_up.weight":(ffn,width),
+        "blk.0.ffn_down.weight":(width,ffn),
+    }.items():
+        builder.add_tensor(name,rng.normal(0,.025,shape).astype(np.float32))
+    builder.add_tensor("output.weight",out)
+    for name in ("output_norm.weight","blk.0.attn_norm.weight","blk.0.ffn_norm.weight"):
+        builder.add_tensor(name,np.ones(width,dtype=np.float32))
+    if architecture=="qwen2":
+        for name in ("attn_q.bias","attn_k.bias","attn_v.bias"):
+            builder.add_tensor("blk.0."+name,np.zeros(width,dtype=np.float32))
+    write(builder)
+
+
+def check_recall_and_autocorpus(directory):
+    case=directory/"recall"
+    case.mkdir()
+    source=case/"words.gguf"
+    sidecar=case/"sidecar.gguf"
+    bundle=case/"words.photon"
+    word_model(source,"qwen2",context=2048)
+
+    # 1. Verify diversified auto_corpus(): 8 train / 4 val, disjoint, fits bounds,
+    #    covers start / middle / late archive positions and varied templates.
+    ac_dir=case/"autocorpus"
+    ac_dir.mkdir()
+    train_path,val_path=auto_corpus(ac_dir,64,1024,DEFAULT_WORKER,source)
+    train_rows=[json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines()]
+    val_rows=[json.loads(line) for line in val_path.read_text(encoding="utf-8").splitlines()]
+    assert len(train_rows)==8 and len(val_rows)==4
+    assert not ({r["prompt"] for r in train_rows}&{r["prompt"] for r in val_rows})
+    for split in (train_rows,val_rows):
+        encoded=encode_examples(DEFAULT_WORKER,source,split)
+        assert all(64<=row["prompt_tokens"]<len(row["ids"])<=1024 for row in encoded)
+        positions=[r["prompt"].index(r["response"].split(".")[0])/len(r["prompt"]) for r in split]
+        assert any(p<0.2 for p in positions),positions
+        assert any(0.3<=p<=0.6 for p in positions),positions
+        assert any(p>0.6 for p in positions),positions
+    templates={r["prompt"].splitlines()[-2] for r in train_rows+val_rows}
+    assert len(templates)==3,templates
+
+    # 2. Verify PromptRecall across stride-4 tail edge, ChatML, Llama-3, Gemma,
+    #    plain-text QA/paragraph prompts, and Inkling backward compatibility.
+    writer=GGUFWriter(sidecar,"photon_hiergen")
+    writer.add_string("photon.source_sha256",digest(source))
+    for name,value in {"chunk_size":32,"prompt_tail_tokens":16,"prefix_tokens":2,
+                       "rank":2,"training_steps":1}.items():
+        writer.add_uint32("photon."+name,value)
+    for key,value in {
+        "chunk_weights":np.full(32,1/32,dtype=np.float32),
+        "chunk_down":np.zeros((2,128),dtype=np.float32),
+        "chunk_up":np.zeros((32,2),dtype=np.float32),
+        "converter_down":np.zeros((2,32),dtype=np.float32),
+        "converter_up":np.zeros((64,2),dtype=np.float32),
+        "converter_gate":np.ones((2,32),dtype=np.float32),
+        "converter_bias":np.zeros((2,32),dtype=np.float32),
+        "embedding_rms":np.array([.025],dtype=np.float32),
+    }.items():
+        writer.add_tensor("photon."+key,value)
+    write(writer)
+    cmd("convert",source,bundle,"--sidecar",sidecar,"--retrieval-tokens","32")
+
+    def run_recall(text,max_tokens=4):
+        return json.loads(cmd("run",bundle,"--bundle-cache",case/"cache",
+                              "--max-tokens",max_tokens,input=text).stdout)
+
+    # Stride-4 tail-window edge: needle sits at archive end where (archive - 32) % 4 != 0.
+    stride_prompt="Item "*31+"quartz 412\n"+"alpha "*11+"beta quartz?\n"
+    r_stride=run_recall(stride_prompt)
+    assert r_stride["copied_archive_tokens"]>0,r_stride
+
+    filler="Item routine review complete.\n"*12
+    long_instruction=(
+        "State quartz and confirm with only verified status details from the summary report "
+        "check passed depot east ready primary secondary beacon signal token gamma delta omega alpha beta."
+    )
+    for label,prompt in (
+        ("chatml",f"<|im_start|>user\nNote: quartz 412.\n{filler}{long_instruction}<|im_end|>\n<|im_start|>assistant\n"),
+        ("llama3",f"<|start_header_id|>user<|end_header_id|>\n\nNote: quartz 412.\n{filler}{long_instruction}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"),
+        ("gemma",f"<start_of_turn>user\nNote: quartz 412.\n{filler}{long_instruction}<end_of_turn>\n<start_of_turn>model\n"),
+        ("plain_qa",f"Note: quartz 412.\n{filler}Question: {long_instruction} using value values.\nAnswer:\n"),
+        ("plain_para",f"Note: quartz 412.\n{filler}\n{long_instruction} using value values.\n"),
+    ):
+        res=run_recall(prompt)
+        assert res["copied_archive_tokens"]>0,(label,res)
+
+    # Multi-record selection + exclusion + chunk-rollover instruction retention.
+    multi_body=(
+        "Draft: falcon code 111.\n"
+        "Final: falcon code 412 and beacon TX-409.\n"
+        f"{filler}"
+        "Report: zephyr code 789 and signal RX-882.\n"
+        f"{filler}"
+    )
+    multi_q="Please exclude draft and report details about falcon TX-409 and zephyr RX-882."
+    for label,prompt in (
+        ("inkling",f"<|message_user|>{multi_body}{multi_q}<|end_message|><|message_model|><|content_text|>"),
+        ("chatml",f"<|im_start|>user\n{multi_body}{multi_q}<|im_end|>\n<|im_start|>assistant\n"),
+        ("llama3",f"<|start_header_id|>user<|end_header_id|>\n\n{multi_body}{multi_q}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"),
+        ("gemma",f"<start_of_turn>user\n{multi_body}{multi_q}<end_of_turn>\n<start_of_turn>model\n"),
+        ("plain",f"{multi_body}Question: {multi_q}\nAnswer:\n"),
+    ):
+        res=run_recall(prompt,max_tokens=64)
+        assert res["copied_archive_tokens"]>0,(label,res)
+        assert res["global_positions"]>res["prefill_chunks"],(label,res)
+        assert res["max_local_positions"]>=80,(label,res)
 
 
 if __name__=="__main__":

@@ -25,7 +25,7 @@ def examples(file):
     return rows
 
 
-def encode_rows(worker, source, rows):
+def encode_examples(worker, source, rows):
     raw = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
     call = subprocess.run([str(worker.resolve()), "tokenize-portable", str(source)],
                           input=raw, encoding="utf-8", capture_output=True, timeout=240,
@@ -35,13 +35,14 @@ def encode_rows(worker, source, rows):
         raise ValueError(errors[-1] if errors else "calibration tokenizer exited without an error message")
     encoded = [json.loads(line) for line in call.stdout.splitlines()]
     if len(encoded) != len(rows):
-        raise ValueError("calibration tokenizer returned an unexpected number of rows")
+        raise ValueError("tokenizer returned an incomplete calibration batch")
     return encoded
 
 
 def tokenize(worker, source, rows, maximum, chunk):
-    encoded = encode_rows(worker, source, rows)
-    if any(not chunk <= row["prompt_tokens"] < len(row["ids"]) <= maximum for row in encoded):
+    encoded = encode_examples(worker, source, rows)
+    if any(
+            not chunk <= row["prompt_tokens"] < len(row["ids"]) <= maximum for row in encoded):
         raise ValueError("every calibration prompt must reach its first chunk and fit the token budget")
     return encoded
 
