@@ -30,6 +30,18 @@ set_target_properties(photon-core PROPERTIES
 target_include_directories(photon-core PRIVATE "${SHINO_LLAMA_SOURCE}/vendor")
 target_link_libraries(photon-core PRIVATE llama ggml ggml-base)
 
+if(MSVC AND GGML_CUDA)
+    # cuBLAS loads at its first use, so the worker can take it from the CUDA
+    # toolkit it was built with when PATH does not name it (use_cuda_toolkit).
+    find_package(CUDAToolkit REQUIRED)
+    set(PHOTON_CUBLAS "cublas64_${CUDAToolkit_VERSION_MAJOR}.dll")
+    target_link_options(photon-core PRIVATE "/DELAYLOAD:${PHOTON_CUBLAS}"
+                        "/DELAYLOAD:cublasLt64_${CUDAToolkit_VERSION_MAJOR}.dll")
+    target_link_libraries(photon-core PRIVATE delayimp)
+    target_compile_definitions(photon-core PRIVATE "PHOTON_CUDA_BIN=\"${CUDAToolkit_BIN_DIR}\""
+                               "PHOTON_CUBLAS_DLL=\"${PHOTON_CUBLAS}\"")
+endif()
+
 if(MSVC)
     target_compile_options(photon-core PRIVATE /utf-8 /bigobj)
 elseif(MINGW)

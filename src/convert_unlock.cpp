@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -17,14 +18,21 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <regex>
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -46,6 +54,17 @@ static unsigned lowest_bit(uint32_t value) {
 
 // Set by --device gpu: the GPU may be any backend's (CUDA first), not CUDA's alone.
 static bool any_gpu = false;
+
+// Most tokens a Session reads in one batch. A GPU reads long prompts slightly
+// faster in larger batches (see the serve-internal defaults).
+static int prompt_batch = 256;
+
+// Greedy replies check up to this many tokens copied from earlier text at
+// once (prompt lookup, see lookup_draft). 0 turns it off.
+static int lookup_tokens = 0;
+// The fewest newest tokens that must match earlier text before guessing.
+// Shorter matches are often common phrases, and wrong guesses cost time.
+static int lookup_match = 3;
 
 static constexpr const char * format = "inkling2-photon-verified-v4";
 static constexpr const char * hiergen_format = "inkling2-photon-hiergen-v5";
@@ -71,12 +90,119 @@ static int argument(const char * value, int min, int max) {
     return number;
 }
 
+#ifdef _WIN32
+// Declared here rather than through <windows.h>, whose macros (min, max,
+// near, far) collide with ordinary names in this file.
+extern "C" {
+__declspec(dllimport) void * __stdcall CreateFileW(const wchar_t * name, unsigned long access, unsigned long share,
+                                                   void * security, unsigned long disposition, unsigned long flags,
+                                                   void * template_file);
+__declspec(dllimport) void * __stdcall CreateFileMappingW(void * file, void * security, unsigned long protect,
+                                                          unsigned long size_high, unsigned long size_low,
+                                                          const wchar_t * name);
+__declspec(dllimport) void * __stdcall MapViewOfFile(void * mapping, unsigned long access, unsigned long offset_high,
+                                                     unsigned long offset_low, size_t bytes);
+__declspec(dllimport) int __stdcall UnmapViewOfFile(const void * address);
+__declspec(dllimport) int __stdcall CloseHandle(void * handle);
+}
+#endif
+
+// A read-only view of a whole file. Rows are then copied without a system
+// call each: through std::ifstream, the 22,000 token embeddings of a
+// 1,000-line document took 0.7 s. The view shares the file's cached pages, so
+// it adds no memory. Empty when the file cannot be mapped; callers then read
+// through a stream.
+class MappedFile {
+public:
+    explicit MappedFile(const fs::path & path) {
+        std::error_code error;
+        const auto bytes = fs::file_size(path, error);
+        if (error || bytes == 0) return;
+#ifdef _WIN32
+        constexpr unsigned long generic_read = 0x80000000UL, share_read = 1, open_existing = 3,
+                                normal = 0x80, page_readonly = 2, map_read = 4;
+        void * file = CreateFileW(path.wstring().c_str(), generic_read, share_read, nullptr, open_existing,
+                                  normal, nullptr);
+        if (file == reinterpret_cast<void *>(static_cast<intptr_t>(-1))) return;
+        void * mapping = CreateFileMappingW(file, nullptr, page_readonly, 0, 0, nullptr);
+        CloseHandle(file);
+        if (mapping == nullptr) return;
+        // The view keeps the mapping alive after its handle is closed.
+        start = static_cast<const char *>(MapViewOfFile(mapping, map_read, 0, 0, 0));
+        CloseHandle(mapping);
+#else
+        const int file = open(path.c_str(), O_RDONLY);
+        if (file < 0) return;
+        void * view = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, file, 0);
+        close(file);
+        if (view != MAP_FAILED) start = static_cast<const char *>(view);
+#endif
+        if (start != nullptr) size = bytes;
+    }
+
+    ~MappedFile() {
+        if (start == nullptr) return;
+#ifdef _WIN32
+        UnmapViewOfFile(start);
+#else
+        munmap(const_cast<char *>(start), size);
+#endif
+    }
+
+    MappedFile(const MappedFile &) = delete;
+    MappedFile & operator=(const MappedFile &) = delete;
+
+    explicit operator bool() const { return start != nullptr; }
+
+    // `bytes` bytes at `offset`, or nullptr when the view does not hold them.
+    const char * at(uint64_t offset, size_t bytes) const {
+        return start != nullptr && offset <= size && bytes <= size - offset ? start + offset : nullptr;
+    }
+
+private:
+    const char * start = nullptr;
+    uint64_t size = 0;
+};
+
+// Run work(i) for each i below count on up to `workers` threads. The first
+// exception any call throws is rethrown here, after every thread has ended.
+template <typename Work>
+static void parallel_for(size_t count, size_t workers, const Work & work) {
+    workers = std::max<size_t>(1, std::min(workers, count));
+    if (workers == 1) {
+        for (size_t i = 0; i < count; ++i) work(i);
+        return;
+    }
+    std::exception_ptr failure;
+    std::mutex failure_lock;
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (size_t t = 0; t < workers; ++t) {
+        threads.emplace_back([&, t]() {
+            try {
+                for (size_t i = t; i < count; i += workers) work(i);
+            } catch (...) {
+                std::lock_guard<std::mutex> hold(failure_lock);
+                if (!failure) failure = std::current_exception();
+            }
+        });
+    }
+    for (auto & thread : threads) thread.join();
+    if (failure) std::rethrow_exception(failure);
+}
+
+// Threads for CPU-side preparation such as chunk summaries. They run between
+// graph computations, so they do not compete with llama.cpp's own threads.
+static size_t preparation_threads() {
+    return std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+}
+
 // Read only the GGUF directory. Each embedding row is read on demand from the
 // same file that supplies the original quantized MoE and attention tensors.
 class Weights {
 public:
     explicit Weights(const fs::path & path, bool portable = false)
-        : path(fs::canonical(path)), file(this->path, std::ios::binary) {
+        : path(fs::canonical(path)), file(this->path, std::ios::binary), mapped(this->path) {
         require(bool(file), "could not open GGUF");
         std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
             gguf_init_from_file(this->path.u8string().c_str(), {true, nullptr}), gguf_free);
@@ -126,50 +252,64 @@ public:
     }
 
 
+    // With a mapped file, embedding() and normalized_embedding() may run on
+    // several threads at once after prepare_embeddings().
+    bool concurrent_embeddings() const { return bool(mapped); }
+
     std::vector<float> embedding(llama_token token) {
         require(token >= 0 && token < rows, "token outside the GGUF embedding table");
-        file.seekg(offset + row_bytes * token);
-        std::vector<char> encoded(row_bytes);
-        require(bool(file.read(encoded.data(), encoded.size())), "could not read token embedding");
+        const uint64_t at = offset + row_bytes * static_cast<uint64_t>(token);
+        const char * encoded = mapped.at(at, row_bytes);
+        std::vector<char> buffer;
+        if (encoded == nullptr) {
+            file.seekg(at);
+            buffer.resize(row_bytes);
+            require(bool(file.read(buffer.data(), buffer.size())), "could not read token embedding");
+            encoded = buffer.data();
+        }
         std::vector<float> result(width);
         if (embedding_type == GGML_TYPE_F32) {
-            std::memcpy(result.data(), encoded.data(), row_bytes);
+            std::memcpy(result.data(), encoded, row_bytes);
         } else {
             const auto convert = ggml_get_type_traits(embedding_type)->to_float;
             require(convert != nullptr, "unsupported token embedding quantization");
-            convert(encoded.data(), result.data(), width);
+            convert(encoded, result.data(), width);
         }
         return result;
     }
 
+    // Read what normalized_embedding() needs besides the rows.
+    void prepare_embeddings() {
+        if (!inkling_input || !embedding_norm.empty()) return;
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
+            gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
+        require(bool(header), "could not read token normalization metadata");
+        const auto norm = gguf_find_tensor(header.get(), "token_embd_norm.weight");
+        const auto eps = gguf_find_key(header.get(), "inkling2_loop.attention.layer_norm_rms_epsilon");
+        require(norm >= 0 && gguf_get_tensor_ne(header.get(), norm)[0] == width &&
+                    gguf_get_tensor_ne(header.get(), norm)[1] == 1 &&
+                    eps >= 0 && gguf_get_kv_type(header.get(), eps) == GGUF_TYPE_FLOAT32,
+                "invalid source token normalization");
+        const auto type = gguf_get_tensor_type(header.get(), norm);
+        std::vector<char> data(ggml_row_size(type, width));
+        file.seekg(gguf_get_data_offset(header.get()) + gguf_get_tensor_offset(header.get(), norm));
+        require(bool(file.read(data.data(), data.size())), "could not read source token normalization");
+        embedding_norm.resize(width);
+        if (type == GGML_TYPE_F32) {
+            std::memcpy(embedding_norm.data(), data.data(), data.size());
+        } else {
+            const auto convert = ggml_get_type_traits(type)->to_float;
+            require(convert != nullptr, "unsupported source token normalization type");
+            convert(data.data(), embedding_norm.data(), width);
+        }
+        embedding_epsilon = gguf_get_val_f32(header.get(), eps);
+        require(std::isfinite(embedding_epsilon) && embedding_epsilon > 0,
+                "invalid source token normalization epsilon");
+    }
+
     std::vector<float> normalized_embedding(llama_token token) {
         if (!inkling_input) return embedding(token);
-        if (embedding_norm.empty()) {
-            std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
-                gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
-            require(bool(header), "could not read token normalization metadata");
-            const auto norm = gguf_find_tensor(header.get(), "token_embd_norm.weight");
-            const auto eps = gguf_find_key(header.get(), "inkling2_loop.attention.layer_norm_rms_epsilon");
-            require(norm >= 0 && gguf_get_tensor_ne(header.get(), norm)[0] == width &&
-                        gguf_get_tensor_ne(header.get(), norm)[1] == 1 &&
-                        eps >= 0 && gguf_get_kv_type(header.get(), eps) == GGUF_TYPE_FLOAT32,
-                    "invalid source token normalization");
-            const auto type = gguf_get_tensor_type(header.get(), norm);
-            std::vector<char> data(ggml_row_size(type, width));
-            file.seekg(gguf_get_data_offset(header.get()) + gguf_get_tensor_offset(header.get(), norm));
-            require(bool(file.read(data.data(), data.size())), "could not read source token normalization");
-            embedding_norm.resize(width);
-            if (type == GGML_TYPE_F32) {
-                std::memcpy(embedding_norm.data(), data.data(), data.size());
-            } else {
-                const auto convert = ggml_get_type_traits(type)->to_float;
-                require(convert != nullptr, "unsupported source token normalization type");
-                convert(data.data(), embedding_norm.data(), width);
-            }
-            embedding_epsilon = gguf_get_val_f32(header.get(), eps);
-            require(std::isfinite(embedding_epsilon) && embedding_epsilon > 0,
-                    "invalid source token normalization epsilon");
-        }
+        prepare_embeddings();
         auto row = embedding(token);
         const double squared = std::inner_product(row.begin(), row.end(), row.begin(), 0.0);
         const auto inverse_rms = 1.0f / std::sqrt(static_cast<float>(squared / width) + embedding_epsilon);
@@ -314,6 +454,7 @@ private:
 
     bool inkling_input = false;
     std::ifstream file;
+    MappedFile mapped;
     std::vector<float> embedding_norm;
     float embedding_epsilon = 0.0f;
     int64_t rows = 0;
@@ -387,9 +528,10 @@ public:
         auto params = llama_context_default_params();
         params.n_ctx = limit * sequences;
         params.n_seq_max = sequences;
-        params.n_batch = std::min(limit, 256);
+        params.n_batch = std::min(limit, prompt_batch);
         params.n_ubatch = params.n_batch;
-        params.n_outputs_max = max_outputs;
+        // llama.cpp keeps at least one output row per sequence.
+        params.n_outputs_max = max_outputs ? std::max(max_outputs, static_cast<uint32_t>(sequences)) : 0;
         params.n_threads = params.n_threads_batch = threads;
         params.n_rs_seq = rollback;
         if (compact_kv) {
@@ -430,6 +572,16 @@ public:
 
     void synchronize() {
         llama_synchronize(ctx.get());
+    }
+
+    // This sequence becomes a copy of another sequence of the same context:
+    // its cache (copied at the next evaluation) and its position.
+    void copy_from(const Session & other) {
+        require(ctx == other.ctx && seq != other.seq, "a Session copies only another sequence of its context");
+        auto * memory = llama_get_memory(ctx.get());
+        require(llama_memory_seq_rm(memory, seq, -1, -1), "could not clear Inkling sequence");
+        llama_memory_seq_cp(memory, other.seq, seq, -1, -1);
+        position = other.position;
     }
 
     json state_footprint() const {
@@ -942,7 +1094,7 @@ private:
 class WordVectors : public LineRanker {
 public:
     WordVectors(const fs::path & path, const llama_vocab * vocab)
-        : vocab(vocab), file(path, std::ios::binary) {
+        : vocab(vocab), file(path, std::ios::binary), mapped(path) {
         require(bool(file), "could not open GGUF for word vectors");
         std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
             gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
@@ -977,10 +1129,15 @@ public:
 
     std::vector<float> scores(const std::string & query, const std::vector<std::string> & texts) override {
         const size_t n = texts.size();
+        // With a mapped file, rows are decoded on several threads (0.19 s on
+        // one for a 1,000-line document). Each thread adds into its own
+        // columns, in the order one thread would, so the scores are the same.
+        // The tokenizer keeps no state between calls, so lines are tokenized
+        // on several threads too.
+        const size_t workers = mapped ? preparation_threads() : 1;
         // Row n is the query.
-        std::vector<std::vector<llama_token>> lines;
-        for (const auto & text : texts) lines.push_back(tokens(text));
-        lines.push_back(tokens(query));
+        std::vector<std::vector<llama_token>> lines(n + 1);
+        parallel_for(n + 1, workers, [&](size_t i) { lines[i] = tokens(i < n ? texts[i] : query); });
         std::unordered_map<llama_token, int> spread;
         for (size_t i = 0; i < n; ++i) {
             std::unordered_set<llama_token> distinct(lines[i].begin(), lines[i].end());
@@ -1004,17 +1161,37 @@ public:
         std::vector<float> result(n, 0.0f);
         for (const auto & table : tables) {
             const size_t width = table.width;
-            std::vector<float> row(width);
-            std::vector<char> encoded(table.row_bytes);
+            // Each distinct token's row length; below zero outside the table.
+            std::unordered_map<llama_token, double> norms;
+            for (const auto & row : weights) {
+                for (const auto & [token, weight] : row) norms.try_emplace(token, -1.0);
+            }
+            std::vector<std::pair<const llama_token, double> *> distinct;
+            distinct.reserve(norms.size());
+            for (auto & entry : norms) distinct.push_back(&entry);
+            parallel_for(distinct.size(), workers, [&](size_t i) {
+                thread_local std::vector<float> row;
+                thread_local std::vector<char> buffer;
+                const llama_token token = distinct[i]->first;
+                if (token < 0 || token >= table.rows) return;
+                row.resize(width);
+                decode(table, source(table, token, buffer), row.data(), width);
+                distinct[i]->second = std::sqrt(std::max(std::inner_product(row.begin(), row.end(), row.begin(), 0.0), 1e-12));
+            });
             // The mean line, from each token's summed weight over all lines.
             std::unordered_map<llama_token, double> common;
             for (size_t i = 0; i < n; ++i) {
                 for (const auto & [token, weight] : weights[i]) common[token] += weight / n;
             }
             std::vector<float> mean(width, 0.0f);
-            for (const auto & [token, weight] : common) {
-                if (!read(table, token, row, encoded)) continue;
-                for (size_t j = 0; j < width; ++j) mean[j] += static_cast<float>(weight) * row[j];
+            {
+                std::vector<llama_token> order;
+                std::vector<std::vector<std::pair<size_t, float>>> uses;
+                for (const auto & [token, weight] : common) {
+                    order.push_back(token);
+                    uses.push_back({{0, static_cast<float>(weight)}});
+                }
+                add_rows(table, norms, order, [&](size_t t) -> const auto & { return uses[t]; }, mean.data(), workers);
             }
             // Lines in blocks, so a very long prompt needs no more memory than
             // a block of vectors; the query is row 0 of the first block.
@@ -1029,14 +1206,14 @@ public:
                 for (size_t i = first; i < last; ++i) {
                     for (const auto & [token, weight] : weights[i]) uses[token].push_back({i - first + skip, weight});
                 }
+                std::vector<llama_token> order;
+                std::vector<const std::vector<std::pair<size_t, float>> *> lists;
                 for (const auto & [token, list] : uses) {
-                    if (!read(table, token, row, encoded)) continue;
-                    for (const auto & [k, weight] : list) {
-                        float * out = sums.data() + k * width;
-                        for (size_t j = 0; j < width; ++j) out[j] += weight * row[j];
-                    }
+                    order.push_back(token);
+                    lists.push_back(&list);
                 }
-                for (size_t k = 0; k < count; ++k) {
+                add_rows(table, norms, order, [&](size_t t) -> const auto & { return *lists[t]; }, sums.data(), workers);
+                parallel_for(count, workers, [&](size_t k) {
                     float * v = sums.data() + k * width;
                     double norm = 0;
                     for (size_t j = 0; j < width; ++j) {
@@ -1045,12 +1222,12 @@ public:
                     }
                     const float scale = static_cast<float>(1.0 / std::sqrt(std::max(norm, 1e-12)));
                     for (size_t j = 0; j < width; ++j) v[j] *= scale;
-                }
+                });
                 if (skip) query_vector.assign(sums.begin(), sums.begin() + width);
-                for (size_t i = first; i < last; ++i) {
-                    const float * v = sums.data() + (i - first + skip) * width;
-                    result[i] += std::inner_product(query_vector.begin(), query_vector.end(), v, 0.0f);
-                }
+                parallel_for(last - first, workers, [&](size_t i) {
+                    const float * v = sums.data() + (i + skip) * width;
+                    result[first + i] += std::inner_product(query_vector.begin(), query_vector.end(), v, 0.0f);
+                });
             }
         }
         return result;
@@ -1073,22 +1250,63 @@ private:
         return ids;
     }
 
-    // Row `token` of the table, scaled to unit length; false if outside it.
-    bool read(const Table & table, llama_token token, std::vector<float> & row, std::vector<char> & encoded) {
-        if (token < 0 || token >= table.rows) return false;
-        file.seekg(table.offset + table.row_bytes * static_cast<uint64_t>(token));
-        require(bool(file.read(encoded.data(), encoded.size())), "could not read a word vector");
-        if (table.type == GGML_TYPE_F32) std::memcpy(row.data(), encoded.data(), encoded.size());
-        else ggml_get_type_traits(table.type)->to_float(encoded.data(), row.data(), table.width);
-        const double norm = std::sqrt(std::max(std::inner_product(row.begin(), row.end(), row.begin(), 0.0), 1e-12));
-        for (auto & value : row) value = static_cast<float>(value / norm);
-        return true;
+    // The encoded row `token` (inside the table): in the mapped file, else
+    // read into `buffer` (one thread only).
+    const char * source(const Table & table, llama_token token, std::vector<char> & buffer) {
+        const uint64_t at = table.offset + table.row_bytes * static_cast<uint64_t>(token);
+        if (mapped) {
+            const char * row = mapped.at(at, table.row_bytes);
+            require(row != nullptr, "word vector outside the mapped GGUF");
+            return row;
+        }
+        buffer.resize(table.row_bytes);
+        file.seekg(at);
+        require(bool(file.read(buffer.data(), buffer.size())), "could not read a word vector");
+        return buffer.data();
+    }
+
+    // `count` values of a row from its encoded blocks at `encoded`.
+    static void decode(const Table & table, const char * encoded, float * out, size_t count) {
+        if (table.type == GGML_TYPE_F32) std::memcpy(out, encoded, count * sizeof(float));
+        else ggml_get_type_traits(table.type)->to_float(encoded, out, static_cast<int64_t>(count));
+    }
+
+    // For each token of `order`, adds weight times its unit row into row k of
+    // `out` for each {k, weight} of uses_of(t). Each thread takes a range of
+    // whole quantization blocks of every row (columns), so each sum is added
+    // in the same order as on one thread.
+    template <typename Uses>
+    void add_rows(const Table & table, const std::unordered_map<llama_token, double> & norms,
+                  const std::vector<llama_token> & order, const Uses & uses_of, float * out, size_t workers) {
+        const size_t block = ggml_blck_size(table.type);
+        const size_t block_bytes = ggml_type_size(table.type);
+        const size_t blocks = table.width / block;
+        std::vector<double> norm(order.size());
+        for (size_t t = 0; t < order.size(); ++t) norm[t] = norms.at(order[t]);
+        const size_t parts = std::max<size_t>(1, std::min(workers, blocks));
+        parallel_for(parts, parts, [&](size_t part) {
+            const size_t first_block = blocks * part / parts;
+            const size_t a = first_block * block;
+            const size_t columns = (blocks * (part + 1) / parts - first_block) * block;
+            std::vector<float> piece(columns);
+            std::vector<char> buffer;
+            for (size_t t = 0; t < order.size(); ++t) {
+                if (norm[t] < 0) continue;
+                decode(table, source(table, order[t], buffer) + first_block * block_bytes, piece.data(), columns);
+                for (auto & value : piece) value = static_cast<float>(value / norm[t]);
+                for (const auto & [k, weight] : uses_of(t)) {
+                    float * target = out + k * table.width + a;
+                    for (size_t j = 0; j < columns; ++j) target[j] += weight * piece[j];
+                }
+            }
+        });
     }
 
     static constexpr size_t block_lines = 2048;  // about 40 MB of 5,120-wide vectors
 
     const llama_vocab * vocab;
     std::ifstream file;
+    MappedFile mapped;
     std::vector<Table> tables;
 };
 
@@ -1099,6 +1317,8 @@ public:
     double selector_share = -1;
     // The question the last extract ranked lines against (for inspection).
     std::string last_question;
+    // Time spent in the line ranker's scores(), for measurements.
+    double rank_seconds = 0;
     // A question written before the document, which the last extract left
     // room for, to be repeated just before prompt[echo_at], the end of the
     // request.
@@ -1170,7 +1390,11 @@ public:
                 bool found_line = false;
                 for (int i = query_end - 1; i >= query_lower; --i) {
                     const auto text = piece(prompt[i]);
-                    if (text.find('\n') != std::string::npos) {
+                    const auto newline = text.find('\n');
+                    // A merged final "。\n" or ".\n" ends the query line itself.
+                    if (i == query_end - 1 && newline != std::string::npos &&
+                        text.find_first_not_of(" \t\r\n", newline) == std::string::npos) continue;
+                    if (newline != std::string::npos) {
                         query_start = text.back() == '\n' ? i + 1 : i;
                         found_line = true;
                         break;
@@ -1432,7 +1656,14 @@ public:
         }
         for (int i = newest_text - 1; i >= search_lo; --i) {
             const auto text = piece(prompt[i]);
-            if (text.find('\n') != std::string::npos) {
+            const auto newline = text.find('\n');
+            if (i == newest_text - 1 && newline != std::string::npos &&
+                text.find_first_not_of(" \t\r\n", newline) == std::string::npos) {
+                // Some tokenizers merge final punctuation and a trailing newline.
+                // That ends the current line, rather than introducing a new one.
+                continue;
+            }
+            if (newline != std::string::npos) {
                 return text.back() == '\n' ? i + 1 : i;
             }
         }
@@ -1465,6 +1696,140 @@ public:
         const auto turn = user_turn();
         if (turn.header < 0 || start < turn.begin) return {};
         return {prompt.begin() + turn.header, prompt.begin() + turn.begin};
+    }
+
+    // The end-of-turn marker of the newest user turn, or -1 without one.
+    int request_end() const {
+        const auto turn = user_turn();
+        return turn.header >= 0 ? turn.end : -1;
+    }
+
+    // The prompt's own turn markers, from its newest user turn: the end of a
+    // turn ("<|im_end|>\n"), a user header ("<|im_start|>user\n"), and the end
+    // of the user's turn with the reply's opening after it. Empty without a
+    // chat template or without an opened reply.
+    struct TurnFrame {
+        std::vector<llama_token> close, user, reply;
+    };
+    TurnFrame turn_frame() const {
+        const auto turn = user_turn();
+        const int size = static_cast<int>(prompt.size());
+        if (turn.header < 0 || turn.end >= size) return {};
+        int next = turn.end + 1;
+        while (next < size && !llama_vocab_is_control(vocab, prompt[next])) ++next;
+        if (next >= size) return {};
+        return {{prompt.begin() + turn.end, prompt.begin() + next},
+                {prompt.begin() + turn.header, prompt.begin() + turn.begin},
+                {prompt.begin() + turn.end, prompt.end()}};
+    }
+
+    // The lines of prompt[first, end), as {begin, end} and their text. Lines
+    // end after a newline, at a control token, or after 96 tokens; a role
+    // name after a control token ("user\n") is framing, not a line. The
+    // request's own last line (the question), any part of it and a copy of it
+    // written before the document are left out: a search would find them
+    // first. A last line of more than 128 tokens is the document itself.
+    struct PromptLine {
+        int begin, end;
+        std::string text;
+    };
+    std::vector<PromptLine> prompt_lines(int first, int end) const {
+        end = std::clamp(end, first, static_cast<int>(prompt.size()));
+        const auto trimmed = [](const std::string & text) {
+            const auto a = text.find_first_not_of(" \t\r\n");
+            if (a == std::string::npos) return std::string{};
+            return text.substr(a, text.find_last_not_of(" \t\r\n") + 1 - a);
+        };
+        std::string question;
+        int question_begin = -1, question_end = -1;
+        if (const auto turn = user_turn(); turn.header >= 0 && turn.end > turn.begin) {
+            int a = turn.end;
+            while (a > turn.begin && piece(prompt[a - 1]).find('\n') == std::string::npos) --a;
+            if (turn.end - a <= 128) {
+                for (int i = a; i < turn.end; ++i) question += piece(prompt[i]);
+                question = trimmed(question);
+                question_begin = a;
+                question_end = turn.end;
+            }
+        }
+        std::vector<PromptLine> lines;
+        std::string line;
+        int a = first;
+        const auto close = [&](int b) {
+            const bool role = a > 0 && llama_vocab_is_control(vocab, prompt[a - 1]) && b - a <= 4;
+            const auto text = trimmed(line);
+            const bool asked = (b > question_begin && a < question_end) || (!question.empty() && text == question);
+            if (b > a && !role && !text.empty() && !asked) {
+                lines.push_back({a, b, line});
+            }
+            line.clear();
+            a = b;
+        };
+        for (int i = first; i < end; ++i) {
+            if (llama_vocab_is_control(vocab, prompt[i])) {
+                close(i);
+                a = i + 1;
+                continue;
+            }
+            const auto text = piece(prompt[i]);
+            line += text;
+            if (text.find('\n') != std::string::npos || i + 1 - a >= 96 || i + 1 == end) close(i + 1);
+        }
+        return lines;
+    }
+
+    // At most count lines and capacity tokens of lines, in the given order.
+    static std::vector<std::pair<int, int>> take_lines(const std::vector<PromptLine> & lines,
+                                                       const std::vector<size_t> & order, int count, int capacity) {
+        std::vector<std::pair<int, int>> result;
+        int used = 0;
+        for (const size_t k : order) {
+            if (static_cast<int>(result.size()) >= count) break;
+            const int size = lines[k].end - lines[k].begin;
+            if (used + size > capacity) continue;
+            used += size;
+            result.push_back({lines[k].begin, lines[k].end});
+        }
+        return result;
+    }
+
+    // The lines of prompt[first, end) closest in meaning to query, closest
+    // first: at most count lines and capacity tokens, as {begin, end}.
+    std::vector<std::pair<int, int>> nearest_lines(int first, int end, const std::string & query,
+                                                   LineRanker & ranker, int count, int capacity) {
+        if (query.find_first_not_of(" \t\r\n") == std::string::npos) return {};
+        const auto lines = prompt_lines(first, end);
+        if (lines.empty()) return {};
+        std::vector<std::string> texts;
+        texts.reserve(lines.size());
+        for (const auto & line : lines) texts.push_back(line.text);
+        const auto ranking = std::chrono::steady_clock::now();
+        const auto similarity = ranker.scores(query, texts);
+        rank_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - ranking).count();
+        std::vector<size_t> order(lines.size());
+        std::iota(order.begin(), order.end(), size_t{0});
+        std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return similarity[x] > similarity[y]; });
+        return take_lines(lines, order, count, capacity);
+    }
+
+    // The lines of prompt[first, end) that contain one of terms exactly, as
+    // ARC's grep reads an archive (Dang et al. 2026): lines with more of the
+    // terms first, then in the prompt's order. At most count lines and
+    // capacity tokens; matched counts every line that contains a term.
+    std::vector<std::pair<int, int>> matching_lines(int first, int end, const std::vector<std::string> & terms,
+                                                    int count, int capacity, int & matched) const {
+        matched = 0;
+        if (terms.empty()) return {};
+        const auto lines = prompt_lines(first, end);
+        std::vector<size_t> order;
+        std::vector<int> hits(lines.size(), 0);
+        for (size_t k = 0; k < lines.size(); ++k) {
+            for (const auto & term : terms) hits[k] += lines[k].text.find(term) != std::string::npos;
+            if (hits[k]) order.push_back(k);
+        }
+        matched = static_cast<int>(order.size());
+        std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return hits[x] > hits[y]; });
+        return take_lines(lines, order, count, capacity);
     }
 
     // Up to capacity of the prompt's own tokens from [first, old_end), in
@@ -1682,7 +2047,9 @@ public:
                 texts.push_back(std::move(line));
             }
             if (!candidates.empty() && question.find_first_not_of(" \t\r\n") != std::string::npos) {
+                const auto ranking = std::chrono::steady_clock::now();
                 const auto similarity = selector->scores(question, texts);
+                rank_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - ranking).count();
                 std::vector<size_t> order(candidates.size());
                 std::iota(order.begin(), order.end(), size_t{0});
                 std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return similarity[x] > similarity[y]; });
@@ -1728,6 +2095,27 @@ public:
     // separated by more than half a window. Score complete lines against the
     // final user paragraph and allow multiple records within a finite budget.
     std::vector<llama_token> retrieve_records(int old_end) {
+        auto original = retrieve_records(old_end, false);
+        if (std::none_of(records.begin(), records.end(), [old_end](const Record & record) {
+                return record.start < old_end && record.suffix_excluded;
+            })) return original;
+
+        // A heading such as "Training example only" when the request says to
+        // ignore the training examples. Keep the original spans if excluding
+        // it would restore more tokens or decoded bytes.
+        auto original_ranges = restored_ranges;
+        auto candidate = retrieve_records(old_end, true);
+        const auto bytes = [&](const std::vector<llama_token> & ids) {
+            size_t n = 0;
+            for (auto token : ids) n += piece(token).size();
+            return n;
+        };
+        if (candidate.size() <= original.size() && bytes(candidate) <= bytes(original)) return candidate;
+        restored_ranges = std::move(original_ranges);
+        return original;
+    }
+
+    std::vector<llama_token> retrieve_records(int old_end, bool suffix_policy) {
         if (!limit || old_end <= 0) return {};
         const auto & s = span();
         if (s.kind == UserSpan::Kind::none) return retrieve_diverse(old_end);
@@ -1738,16 +2126,20 @@ public:
         if (record_prompt_end != end) build_records(begin, end);
         if (records.empty()) return retrieve_diverse(old_end);
 
+        const auto excluded = [&](const Record & record) {
+            return record.excluded || (suffix_policy && record.suffix_excluded);
+        };
         std::vector<size_t> selected;
         uint32_t covered = 0;
         // Reserve space for three complete evidence records and a bounded
         // continuation of the record across the exact-window boundary.
         int remaining = 4 * limit;
         // Preserve the start of a short record that straddles the KV cut.
-        // Its remainder is already present in the exact local window.
+        // Its remainder is already present in the exact local window. A
+        // record that ends at the cut does not straddle it.
         int bridge = cutoff;
         for (const auto & record : records) {
-            if (!record.excluded && record.start < cutoff && cutoff <= record.end &&
+            if (!excluded(record) && record.start < cutoff && cutoff < record.end &&
                 record.end - record.start <= 2 * limit &&
                 cutoff - record.start <= limit) {
                 bridge = record.start;
@@ -1756,7 +2148,7 @@ public:
             }
         }
         const bool focused_reference = std::count_if(records.begin(), records.end(), [&](const Record & record) {
-            return record.has_reference && record.end <= bridge && !record.excluded && record.terms;
+            return record.has_reference && record.end <= bridge && !excluded(record) && record.terms;
         }) >= 2;
         // Identifiers that a selected record shares with a few other records,
         // such as a code given for an alias. The record they name is the
@@ -1776,7 +2168,7 @@ public:
             bool found_link = false;
             for (size_t i = 0; i < records.size(); ++i) {
                 const auto & record = records[i];
-                if (record.end > bridge || record.end - record.start > remaining || record.excluded ||
+                if (record.end > bridge || record.end - record.start > remaining || excluded(record) ||
                     std::any_of(spans.begin(), spans.end(), [&](const auto & span) {
                         return span.first <= record.start && record.end <= span.second;
                     })) continue;
@@ -1812,8 +2204,7 @@ public:
         // A record that names the question's identifier is the evidence.
         // Replacing it with a fixed window can cut it or pick a neighbour.
         const bool identified = selected.size() == 1 && records[selected.front()].has_reference;
-        if (selected.size() < 2 && !identified && std::none_of(records.begin(),records.end(),
-                [](const Record & record) { return record.excluded; })) {
+        if (selected.size() < 2 && !identified && std::none_of(records.begin(), records.end(), excluded)) {
             auto legacy = retrieve_diverse(old_end);
             if (legacy.empty() && !selected.empty()) {
                 restored_ranges = json::array();
@@ -1877,6 +2268,7 @@ private:
         uint32_t terms;
         double phrase_score;
         bool excluded;
+        bool suffix_excluded;  // "<excluded label> only" as the heading
         bool has_reference;
         std::vector<std::string> ids;  // sorted identifiers in the line
     };
@@ -2349,12 +2741,22 @@ private:
             const bool excluded = std::any_of(labels.begin(),labels.end(),[&](const std::string & label) {
                 return heading.find(label) != std::string_view::npos;
             });
+            const auto normalized = labels.empty() ? std::string{} : ascii_lower(trim_spaces(heading));
+            constexpr std::string_view suffix = " only";
+            bool suffix_excluded = false;
+            if (!excluded && normalized.size() > suffix.size() &&
+                normalized.compare(normalized.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                const auto parent_heading = normalized.substr(0, normalized.size() - suffix.size());
+                suffix_excluded = std::any_of(labels.begin(), labels.end(), [&](const std::string & label) {
+                    return parent_heading == label || parent_heading + "s" == label;
+                });
+            }
             auto ids = identifiers(raw);
             const bool has_reference = std::any_of(query_ids.begin(), query_ids.end(), [&](const std::string & id) {
                 return std::binary_search(ids.begin(), ids.end(), id);
             });
             for (const auto & id : ids) ++record_ids[id];
-            records.push_back({a,b,terms,score,excluded,has_reference,std::move(ids)});
+            records.push_back({a,b,terms,score,excluded,suffix_excluded,has_reference,std::move(ids)});
         }
     }
 
@@ -2508,7 +2910,40 @@ struct PromptCache {
     std::vector<llama_token> tokens;
     std::vector<uint8_t> state;
     bool compact_kv = false;
+    int snapshots = 0;
 };
+
+// Prompt lookup: where the newest few tokens of the prompt and reply appeared
+// before, the tokens that followed them there, at most count of them. Replies
+// often copy names, numbers and phrases from the prompt or from themselves.
+static std::vector<llama_token> lookup_draft(const std::vector<llama_token> & prompt,
+                                             const std::vector<llama_token> & reply, int count) {
+    constexpr int longest = 4;
+    const int shortest = lookup_match;
+    const size_t total = prompt.size() + reply.size();
+    const auto at = [&](size_t i) { return i < prompt.size() ? prompt[i] : reply[i - prompt.size()]; };
+    for (int match = longest; match >= shortest; --match) {
+        if (total <= static_cast<size_t>(match)) {
+            continue;
+        }
+        const size_t tail = total - match;
+        // The newest earlier occurrence.
+        for (size_t start = tail; start-- > 0;) {
+            int same = 0;
+            while (same < match && at(start + same) == at(tail + same)) {
+                ++same;
+            }
+            if (same == match) {
+                std::vector<llama_token> draft;
+                for (size_t i = start + match; i < total && static_cast<int>(draft.size()) < count; ++i) {
+                    draft.push_back(at(i));
+                }
+                return draft;
+            }
+        }
+    }
+    return {};
+}
 
 // Where the newest turn header starts (ChatML, Llama 3, Gemma, Inkling), or
 // the last prompt token. The prompt's state up to there can be reused.
@@ -2537,7 +2972,7 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
                          int budget, int threads, llama_sampler * sampler = nullptr,
                          const TextBoundary & boundary = {}, const TokenObserver & observe = {},
                          ResponseStarts starts = {}, const std::vector<llama_token> & draft = {},
-                         PromptCache * cache = nullptr) {
+                         PromptCache * cache = nullptr, int lookup = 0) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     double prefill_seconds = 0;
@@ -2546,29 +2981,35 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
     size_t reused = 0;
     // Inkling also stores short-convolution state. Retain enough snapshots
     // to roll that state back alongside the attention keys and values.
-    const int rollback = draft.size() > 1 ? static_cast<int>(draft.size()) - 1 : 0;
+    // Prompt lookup keeps the reply exactly as greedy decoding would.
+    const int guesses = sampler ? 0 : lookup;
+    const int rollback = std::max(draft.size() > 1 ? static_cast<int>(draft.size()) - 1 : 0, guesses);
     // Reserve room for ordinary answers before growing towards the caller's
     // full token budget. Cache allocation must not depend on the user supplying
     // a small output limit.
     int room = std::min(budget, 512);
     std::unique_ptr<Session> target;
     bool compact_kv = false;
+    // Only the last prompt token and the draft rows return logits. Bounding
+    // the output rows keeps the compute buffer small for large batches.
+    const auto outputs = static_cast<uint32_t>(std::max<size_t>({1, draft.size(), static_cast<size_t>(guesses) + 1}));
     const auto allocate = [&](int snapshots) {
         target.reset();
         const int limit = static_cast<int>(prompt.size()) + room;
         try {
-            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
+            target = std::make_unique<Session>(model, limit, threads, false, outputs, snapshots, compact_kv);
         } catch (const std::runtime_error &) {
             if (compact_kv) {
                 throw;
             }
             compact_kv = true;
-            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
+            target = std::make_unique<Session>(model, limit, threads, false, outputs, snapshots, compact_kv);
         }
         const auto before_prefill = Clock::now();
         size_t read = 0;
-        if (cache && snapshots == 0) {
-            if (!cache->state.empty() && cache->compact_kv == compact_kv && cache->tokens.size() < prompt.size() &&
+        if (cache && (snapshots == 0 || draft.empty())) {
+            if (!cache->state.empty() && cache->compact_kv == compact_kv && cache->snapshots == snapshots &&
+                    cache->tokens.size() < prompt.size() &&
                     std::equal(cache->tokens.begin(), cache->tokens.end(), prompt.begin()) &&
                     target->load_state(cache->state, static_cast<llama_pos>(cache->tokens.size()))) {
                 read = cache->tokens.size();
@@ -2579,6 +3020,7 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
                 cache->state = target->save_state();
                 cache->tokens.assign(prompt.begin(), prompt.begin() + split);
                 cache->compact_kv = compact_kv;
+                cache->snapshots = snapshots;
                 read = split;
             }
         }
@@ -2634,12 +3076,43 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
             }
         }
     }
+    size_t guessed = 0, guessed_right = 0;
+    std::vector<llama_token> guess;
     while (!stopped && tokens.size() < static_cast<size_t>(budget)) {
         if (!tokens.empty()) {
             if (target->position == static_cast<llama_pos>(prompt.size()) + room) {
                 room = std::min(budget, room * 2);
-                allocate(0);
+                allocate(guesses);
                 target->append(tokens.data(), tokens.size() - 1);
+            }
+            // The newest token goes in one batch with the guessed tokens after
+            // it. Each row's logits check the next guess; the first mismatch
+            // is replaced by the model's own token and the rest is discarded.
+            const int fits = std::min({guesses,
+                                       static_cast<int>(prompt.size()) + room - static_cast<int>(target->position) - 1,
+                                       budget - static_cast<int>(tokens.size()) - 1});
+            guess = fits > 0 ? lookup_draft(prompt, tokens, fits) : std::vector<llama_token>{};
+            if (!guess.empty()) {
+                const llama_pos base = target->position;
+                guess.insert(guess.begin(), tokens.back());
+                target->append_draft(guess.data(), static_cast<int>(guess.size()));
+                guessed += guess.size() - 1;
+                for (size_t i = 0; i < guess.size(); ++i) {
+                    const auto token = prefix.sample(*target, sampler, vocabulary, static_cast<int>(i));
+                    commit(token);
+                    const bool right = i + 1 < guess.size() && token == guess[i + 1];
+                    guessed_right += right;
+                    if (right && !stopped) {
+                        continue;
+                    }
+                    if (i + 1 < guess.size() && !target->discard_after(base + static_cast<llama_pos>(i) + 1)) {
+                        target->reset();
+                        target->append(prompt.data(), prompt.size());
+                        target->append(tokens.data(), tokens.size() - 1);
+                    }
+                    break;
+                }
+                continue;
             }
             target->step(tokens.back());
         }
@@ -2651,6 +3124,7 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
     return {{"mode", "baseline"}, {"tokens", tokens}, {"text", detokenize(vocab, tokens)},
             {"global_positions", target->position}, {"prompt_tokens", prompt.size()}, {"stopped", stopped},
             {"draft_proposed", draft.size()}, {"draft_accepted", accepted},
+            {"lookup_proposed", guessed}, {"lookup_accepted", guessed_right},
             {"cached_prompt_tokens", reused},
             {"prefill_seconds", initial_prefill_seconds},
             {"first_seconds", std::chrono::duration<double>(sampled_first - started).count()},
@@ -2851,7 +3325,8 @@ public:
             // original model would. Compression only applies beyond it.
             if (exact > 0 && static_cast<int>(prompt.size()) <= exact) {
                 auto result = full_context(model.get(), prompt, budget, threads, sampler, boundary, observe,
-                                           std::move(starts), {}, prompt_caching ? &prompt_cache : nullptr);
+                                           std::move(starts), {}, prompt_caching ? &prompt_cache : nullptr,
+                                           lookup_tokens);
                 result["exact_tokens"] = exact;
                 return result;
             }
@@ -2859,7 +3334,7 @@ public:
                            observe, std::move(starts), nullptr, sampling, exact,
                            selector ? static_cast<LineRanker *>(selector.get())
                                     : word_ranking ? word_vectors.get() : nullptr,
-                           ranker_share);
+                           ranker_share, learned->search_steps);
         }
         if (retrofit) {
             return generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads, sampler,
@@ -3292,6 +3767,26 @@ private:
 };
 
 static void worker(json config, int context, int threads, bool cuda, bool offline_probe = false) {
+    // On an RTX 4070 with Qwen3.8 27B, 512-token batches read prompts
+    // 4-9% faster with Vulkan and 2-3% with CUDA than 256, in the same
+    // memory. A batch of guessed tokens costs little more than one
+    // token on a GPU: copied text such as rewrites and code came 1.4-1.9
+    // times faster, other replies at the same speed. On a CPU, each
+    // guess costs nearly a token. The environment variables are for
+    // measurements.
+    if (cuda) {
+        prompt_batch = 512;
+        lookup_tokens = 4;
+    }
+    if (const char * batch = std::getenv("SHINO_PROMPT_BATCH")) {
+        prompt_batch = argument(batch, 1, 8192);
+    }
+    if (const char * lookup = std::getenv("SHINO_LOOKUP")) {
+        lookup_tokens = argument(lookup, 0, 32);
+    }
+    if (const char * match = std::getenv("SHINO_LOOKUP_MIN")) {
+        lookup_match = argument(match, 1, 99);
+    }
     int gpu_layers = -1;
     if (offline_probe && cuda) {
         if (const char * layers = std::getenv("SHINO_PHOTON_PROBE_GPU_LAYERS")) {
@@ -3511,13 +4006,20 @@ static void worker(json config, int context, int threads, bool cuda, bool offlin
     }
 }
 
-// "cuda" and "gpu" both offload to a GPU; see load_model for the device order.
+// "cuda" and "gpu" both offload to a GPU: "cuda" to a CUDA device only, "gpu"
+// to a CUDA device first and else to another GPU (see load_model).
 static bool gpu_device(const std::string & device) {
     require(device == "cpu" || device == "cuda" || device == "gpu", "device must be cpu, cuda or gpu");
+    any_gpu = device == "gpu";
     return device != "cpu";
 }
 
 static int worker_main(int argc, char ** argv) {
+#ifdef PHOTON_LOAD_BACKENDS
+    // A llama.cpp built with loadable backends (GGML_BACKEND_DL, as in its
+    // release archives) registers no device, not even the CPU, until they load.
+    ggml_backend_load_all();
+#endif
     try {
         if (argc == 3 && std::string(argv[1]) == "check-portable") {
             llama_backend_init();
@@ -3562,7 +4064,28 @@ static int worker_main(int argc, char ** argv) {
 }
 
 #ifdef _WIN32
+#ifdef PHOTON_CUDA_BIN
+extern "C" __declspec(dllimport) int __stdcall SetDllDirectoryW(const wchar_t * path);
+
+// cuBLAS is delay-loaded (see CMakeLists.txt), so it can come from the CUDA
+// toolkit this worker was built with when PATH does not name it, as with a
+// toolkit unpacked without its installer.
+static void use_cuda_toolkit() {
+    for (const char * sub : {"/x64", ""}) {
+        const auto dir = fs::u8path(std::string(PHOTON_CUDA_BIN) + sub).make_preferred();
+        std::error_code error;
+        if (fs::exists(dir / PHOTON_CUBLAS_DLL, error)) {
+            SetDllDirectoryW(dir.wstring().c_str());
+            return;
+        }
+    }
+}
+#endif
+
 int wmain(int argc, wchar_t ** argv) {
+#ifdef PHOTON_CUDA_BIN
+    use_cuda_toolkit();
+#endif
     std::vector<std::string> encoded;
     encoded.reserve(argc);
     for (int i = 0; i < argc; ++i) {

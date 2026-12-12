@@ -34,12 +34,20 @@ public:
         chunk = uint_value("photon.chunk_size");
         prefix = uint_value("photon.prefix_tokens");
         rank = uint_value("photon.rank");
+        // Sidecars trained for the latent reader (with the backbone, e.g. by LoRA)
+        // pool each chunk in more groups and let the local window attend to
+        // every archived latent instead of a prefix made from the last one.
+        groups = static_cast<int>(optional_uint_value("photon.groups", 4));
+        reader = static_cast<int>(optional_uint_value("photon.reader", 0));
+        require(groups >= 1 && groups <= 2048 && (reader == 0 || reader == 1), "invalid PHOTON reader metadata");
         prompt_tail = description.value("prompt_tail_tokens", 0);
         retrieval_tokens = description.value("retrieval_tokens", 0);
         tool_context_tokens = description.value("tool_context_tokens", 0);
         active_turn_tokens = description.value("active_turn_tokens", 0);
         request_tokens = description.value("request_tokens", 0);
         exact_tokens = description.value("exact_tokens", 0);
+        search_steps = description.value("search_steps", 0);
+        require(search_steps >= 0 && search_steps <= 8, "search_steps must be between 0 and 8");
         require(retrieval_tokens >= 0 && retrieval_tokens <= 64 &&
                     tool_context_tokens >= 0 && tool_context_tokens <= 768 &&
                     active_turn_tokens >= 0 && active_turn_tokens <= 512 &&
@@ -187,6 +195,12 @@ public:
 
     int chunk = 0;
     int prefix = 0;
+    // Chunk pooling groups (chunk_down has groups * width inputs).
+    int groups = 4;
+    // 0: the local window starts with condition(parent) (the paper's converter).
+    // 1: the local window is a copy of the coarse span [sink, latents...]
+    //    followed by its tokens, so it attends to every archived latent.
+    int reader = 0;
     int prompt_tail = 0;
     int retrieval_tokens = 0;
     int tool_context_tokens = 0;
@@ -195,6 +209,9 @@ public:
     // Prompts up to this many tokens are read in full. Longer ones keep this
     // many of their own tokens exact in the local window. 0 disables both.
     int exact_tokens = 0;
+    // How many times the model may search a long prompt's lines by meaning
+    // before it answers (hiergen); 0 turns searching off.
+    int search_steps = 0;
     int mtp_steps = 0;
     int mtp_rank = 0;
 
@@ -220,7 +237,6 @@ private:
         return row;
     }
 
-    static constexpr int groups = 4;
     int width;
     int rank = 0;
     float scale = 0.0f;
@@ -556,7 +572,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     llama_sampler * sampler, const TextBoundary & boundary,
                     const TokenObserver & observe, ResponseStarts starts,
                     const std::vector<llama_token> * teacher = nullptr, SamplingParams sampling = {},
-                    int exact = 0, LineRanker * selector = nullptr, double selector_share = -1) {
+                    int exact = 0, LineRanker * selector = nullptr, double selector_share = -1,
+                    int search_steps = 0) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -579,7 +596,6 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // exact from the first answer token on. Without one, they return only
     // after the local window rolls over, as in earlier bundles.
     const int request = tools.empty() ? hierarchy.request_tokens : 0;
-    const int coarse_limit = std::max(1, complete + (tail + budget + transition_tail) / chunk);
     PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0);
     recall.selector_share = selector_share;
     const int instruction_start = request ? recall.request_start(request)
@@ -599,18 +615,49 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int sink = (request || keep_lines) && instruction_start > 0 ? 1 : 0;
     const int threshold_tail = chunk + rolling_tail;
     const int room = keep_lines ? std::max(threshold_tail, std::min(budget, exact / 4)) : 0;
+    const bool read_all = hierarchy.reader == 1;
+    const bool use_mtp = !read_all && hierarchy.has_mtp() && !teacher &&
+                         (sampler == nullptr || sampling.temperature > 0.0f);
+    // Searching again (search_steps): the exact window holds only part of a
+    // long prompt, and a question in other words than the document misses
+    // lines. A note at the end of the request lets the model write
+    // "_search <words>" before its answer; the lines of the prompt closest in
+    // meaning to those words (the line ranker) come back in a user's turn, and
+    // the model searches again or answers. "_grep <text>" lists the lines that
+    // contain the text exactly instead, as ARC reads an archive (Dang et al.
+    // 2026): a meaning search ranks a near but wrong line high, where the
+    // exact words of the right one find it. On 48 reworded lookups in a
+    // 300-line log (exact 2048, word vectors, up to 4 searches), 47 were
+    // answered on an RTX 4070 against 40 without searching, and 45 against 41
+    // on a T4 (44 for the full context). The model rarely writes _grep, but
+    // the note changes its search words: 44 on the RTX 4070 with the earlier
+    // note, and 47 on the T4 with an earlier version, so two or three of 48
+    // are within what changes between GPUs and runs.
+    const bool searching = keep_lines && search_steps > 0 && selector && !use_mtp && !teacher;
+    constexpr int search_lines = 10, search_grep_lines = 20, search_capacity = 512, search_least_lines = 64,
+                  search_action_tokens = 64, search_framing = 96;
+    // The window keeps room for two searches, each with a full action, at
+    // most search_capacity tokens of lines and their framing. Shorter results
+    // leave room for more, up to search_steps. The room enlarges every
+    // request's context: reserving all 4 steps (4,128 tokens) on a 12 GB GPU
+    // slowed the first token from about 2.5 s to 12 s.
+    const int search_room = searching
+        ? std::min(search_steps, 2) * (search_action_tokens + search_capacity + search_framing) : 0;
     const int bound = std::max({legacy_bound, chunk + rolling_tail + sink + hierarchy.prefix +
                                           static_cast<int>(header.size()) + std::max(rolling_tail, request) +
                                           4 * hierarchy.retrieval_tokens,
-                                keep_lines ? sink + hierarchy.prefix + exact + room : 0});
+                                keep_lines ? sink + hierarchy.prefix + exact + room + search_room : 0});
     // The question terms that rank archived lines: the request's last lines.
     const int query_begin = keep_lines ? recall.request_start(64) : length;
     // MTP drafting reads the local span's hidden states and verifies several
     // tokens per batch, so it keeps a local context of its own. Otherwise the
     // coarse and local spans are two sequences of one context. Both request
     // only the last output row of a batch, including during batched prefill.
-    const bool use_mtp = hierarchy.has_mtp() && !teacher && (sampler == nullptr || sampling.temperature > 0.0f);
-    Session coarse(model, use_mtp ? coarse_limit : std::max(coarse_limit, bound), threads, true, 1, 0, false,
+    // The latent reader keeps [prompt[0], latents...] in the coarse span and
+    // copies that span into the local one before its window: room for both.
+    const int coarse_limit = std::max(1, complete + (tail + budget + search_room + transition_tail) / chunk);
+    const int coarse_cells = read_all ? 1 + coarse_limit + bound : std::max(coarse_limit, bound);
+    Session coarse(model, use_mtp ? coarse_limit : coarse_cells, threads, true, 1, 0, false,
                    nullptr, nullptr, use_mtp ? 1 : 2);
     const auto local_span = use_mtp
         ? std::make_unique<Session>(model, bound, threads, true, static_cast<uint32_t>(hierarchy.mtp_steps + 1),
@@ -623,22 +670,57 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int copied = 0;
     // Each batch reads every weight once, so exact tokens go in one batch.
     std::vector<llama_token> window;
+    double select_seconds = 0;
+    // Where the local window starts: after the copied coarse span for the latent reader.
+    int origin = 0;
+    const auto text_tokens = [vocab](const std::string & text) {
+        const int count = -llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()), nullptr, 0, false, false);
+        std::vector<llama_token> ids(std::max(count, 0));
+        require(count <= 0 || llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()), ids.data(), count,
+                                             false, false) == count, "could not tokenize a PHOTON note");
+        return ids;
+    };
+    // The search note goes at the end of the request (before its end-of-turn
+    // marker) while that is in the window, else after the kept lines.
+    const auto search_note = searching
+        ? text_tokens("\n\n[PHOTON] The text above is long, so only some of its lines are shown. "
+                      "If a line you need may be missing, first write one line: _search <words> shows the " +
+                      std::to_string(search_lines) + " lines closest in meaning to <words>, and _grep <text> "
+                      "shows the lines that contain <text> exactly (\"a|b\" for either), to check words the "
+                      "line itself may use. You may search again with other words, " +
+                      std::to_string(search_steps) + (search_steps == 1 ? " search" : " searches") +
+                      " in all. Then answer.")
+        : std::vector<llama_token>{};
+    const int note_end = searching ? recall.request_end() : -1;
+    // The prompt lines a search ranks: those the exact window chooses from.
+    int document_end = 0;
     const auto apply_parent = [&](bool rollover, const std::vector<llama_token> & recent) {
-        local.reset();
+        if (read_all) {
+            local.copy_from(coarse);
+        } else {
+            local.reset();
+        }
         if (!tools.empty()) {
             local.append(tools.data(), tools.size());
         }
-        if (sink) {
-            local.append(prompt.data(), sink);
+        if (!read_all) {
+            if (sink) {
+                local.append(prompt.data(), sink);
+            }
+            local.prefill_latents(hierarchy.condition(coarse.hidden()), false, use_mtp);
         }
-        local.prefill_latents(hierarchy.condition(coarse.hidden()), false, use_mtp);
+        origin = read_all ? local.position : 0;
         const bool keep_request = rollover || request > 0;
         const int search_end = keep_request ? std::min(archived,instruction_start) : archived;
         const int requested = keep_request ? std::max(0, archived - instruction_start) : 0;
+        if (!document_end) document_end = search_end;
+        const auto selecting = Clock::now();
         const auto recovered = keep_lines
             ? recall.extract(sink, search_end, std::max(0, exact - static_cast<int>(turn.prefix.size()) - requested -
-                                                              static_cast<int>(recent.size())), query_begin, selector)
+                                                              static_cast<int>(recent.size() + search_note.size())),
+                             query_begin, selector)
             : recall.retrieve_records(search_end);
+        select_seconds += std::chrono::duration<double>(Clock::now() - selecting).count();
         window.assign(turn.prefix.begin(), turn.prefix.end());
         window.insert(window.end(), header.begin(), header.end());
         window.insert(window.end(), recovered.begin(), recovered.end());
@@ -647,16 +729,24 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const auto & echo = recall.echo_tokens;
         const int echo_at = keep_lines && !echo.empty() ? recall.echo_at - archived : -1;
         const bool echo_last = echo_at >= 0 && echo_at <= static_cast<int>(recent.size());
+        const int note_at = note_end >= 0 ? note_end - archived : -1;
+        const bool note_last = searching && note_at >= 0 && note_at <= static_cast<int>(recent.size());
         if (keep_lines && !echo_last) {
             window.insert(window.end(), echo.begin(), echo.end());
+        }
+        if (searching && !note_last) {
+            window.insert(window.end(), search_note.begin(), search_note.end());
         }
         if (keep_request && archived > instruction_start) {
             window.insert(window.end(), prompt.begin() + instruction_start, prompt.begin() + archived);
         }
-        if (echo_last) {
-            window.insert(window.end(), recent.begin(), recent.begin() + echo_at);
-            window.insert(window.end(), echo.begin(), echo.end());
-            window.insert(window.end(), recent.begin() + echo_at, recent.end());
+        if (echo_last || note_last) {
+            // Both mark the end of the request; the note follows the echo.
+            const int at = echo_last ? echo_at : note_at;
+            window.insert(window.end(), recent.begin(), recent.begin() + at);
+            if (echo_last) window.insert(window.end(), echo.begin(), echo.end());
+            if (note_last) window.insert(window.end(), search_note.begin(), search_note.end());
+            window.insert(window.end(), recent.begin() + at, recent.end());
         } else {
             window.insert(window.end(), recent.begin(), recent.end());
         }
@@ -666,21 +756,39 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         copied = std::max(copied, static_cast<int>(recovered.size()));
     };
 
-    std::vector<std::vector<float>> latents;
-    constexpr int prefill_batch = 128;
-    for (int offset = 0, i = 0; offset < archive; ++i) {
-        const int count = (i == 0 && partial) ? partial : chunk;
-        latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
+    // The archived chunks, oldest first: {offset, count}. Only the first may be partial.
+    std::vector<std::pair<int, int>> spans;
+    for (int offset = 0; offset < archive;) {
+        const int count = (spans.empty() && partial) ? partial : chunk;
+        spans.push_back({offset, count});
         offset += count;
-        if (i + 1 == complete || latents.size() == prefill_batch) {
-            coarse.prefill_latents(latents, i + 1 == complete);
-            latents.clear();
-        }
+    }
+    // Each chunk's summary depends on its own tokens only, so the chunks of a
+    // batch are summarized on several threads: 22,000 tokens took 0.67 s on one.
+    weights.prepare_embeddings();
+    const size_t summary_threads = weights.concurrent_embeddings() ? preparation_threads() : 1;
+    constexpr size_t prefill_batch = 128;
+    double summarize_seconds = 0;
+    if (read_all && !spans.empty()) {
+        coarse.append(prompt.data(), 1);
+    }
+    for (size_t first = 0; first < spans.size(); first += prefill_batch) {
+        const size_t last = std::min(spans.size(), first + prefill_batch);
+        std::vector<std::vector<float>> latents(last - first);
+        const auto summarizing = Clock::now();
+        parallel_for(latents.size(), summary_threads, [&](size_t k) {
+            const auto [offset, count] = spans[first + k];
+            latents[k] = hierarchy.summarize(weights, prompt.data() + offset, count);
+        });
+        summarize_seconds += std::chrono::duration<double>(Clock::now() - summarizing).count();
+        coarse.prefill_latents(latents, last == spans.size());
     }
     // The first chunk has no preceding context. It starts directly from the
     // original token embeddings. Later chunks receive only P(prefix) and
     // their own tokens, including during generation.
     std::vector<llama_token> current(prompt.begin() + archive, prompt.end());
+    coarse.synchronize();
+    const auto coarse_read = Clock::now();
     if (complete > 0) {
         apply_parent(false, current);
     } else if (!current.empty()) {
@@ -692,7 +800,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     bool in_text = true;
     bool stopped = false;
     double teacher_nll = 0;
-    int local_peak = local.position;
+    // The window alone: the latent reader's copied coarse span is not part of it.
+    int local_peak = local.position - origin;
     int mtp_drafted = 0;
     int mtp_accepted = 0;
     int mtp_verify_batches = 0;
@@ -705,8 +814,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const bool first_transition = coarse.position == 0;
         const int threshold = chunk + (first_transition ? 0 : rolling_tail);
         const int pending = static_cast<int>(current.size());
-        if (!(keep_lines ? local.position + 1 > bound && pending >= threshold : pending == threshold)) {
+        if (!(keep_lines ? local.position - origin + 1 > bound && pending >= threshold : pending == threshold)) {
             return false;
+        }
+        if (read_all && first_transition) {
+            coarse.append(prompt.data(), 1);
         }
         const int consumed = first_transition ? chunk - transition_tail
                              : keep_lines ? (pending - rolling_tail) / chunk * chunk : chunk;
@@ -718,6 +830,197 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         apply_parent(true, current);
         return true;
     };
+    // The reply so far may be a search action: tokens[answer_begin, end) is the
+    // text written since the last search. Until it reads as an answer, it is
+    // held back from the caller, and the reply the caller gets starts after
+    // the last search.
+    int answer_begin = 0;
+    bool answering = !searching;
+    int searches_done = 0;
+    double search_seconds = 0;
+    json searches = json::array();
+    enum class Reply { answer, pending, search };
+    std::string search_query;
+    // _search ranks lines by meaning; _grep (ARC's exact search) lists the
+    // lines that contain the words.
+    bool search_exact = false;
+    // ended: the last token ends the turn, and the action, if any, ends before it.
+    // A reply held for search_action_tokens is no longer held: an action that
+    // long searches for the words written so far.
+    const auto read_reply = [&](bool ended) {
+        std::string text = detokenize(vocab, {tokens.begin() + answer_begin, tokens.end() - (ended ? 1 : 0)});
+        const bool cut = !ended && static_cast<int>(tokens.size()) - answer_begin >= search_action_tokens;
+        const auto start = text.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) return ended || cut ? Reply::answer : Reply::pending;
+        // "_search" or "_grep", also written "_ search".
+        if (text[start] != '_') return Reply::answer;
+        const auto name = text.find_first_not_of(" \t", start + 1);
+        if (name == std::string::npos) return ended || cut ? Reply::answer : Reply::pending;
+        const auto rest = text.substr(name);
+        std::string word;
+        bool partial = false;
+        for (const std::string action : {"search", "grep"}) {
+            if (rest.size() < action.size()) {
+                partial = partial || action.compare(0, rest.size(), rest) == 0;
+            } else if (rest.compare(0, action.size(), action) == 0 &&
+                       (rest.size() == action.size() ||
+                        !std::isalnum(static_cast<unsigned char>(rest[action.size()])))) {
+                word = action;
+            }
+        }
+        if (word.empty()) return partial && !ended && !cut ? Reply::pending : Reply::answer;
+        search_exact = word == "grep";
+        auto line = rest.substr(word.size());
+        const auto newline = line.find('\n');
+        if (newline == std::string::npos && !ended && !cut) return Reply::pending;
+        line = line.substr(0, newline);
+        // Quotes, a colon and an archive name ("§1a2b") around the words.
+        const auto trim = [](std::string s) {
+            while (!s.empty()) {
+                bool cut = false;
+                for (const std::string mark : {" ", "\t", "\r", ":", "：", "\"", "'", "`", "「", "」", "『", "』", "“", "”"}) {
+                    if (s.size() >= mark.size() && s.compare(0, mark.size(), mark) == 0) {
+                        s.erase(0, mark.size());
+                        cut = true;
+                    } else if (s.size() >= mark.size() && s.compare(s.size() - mark.size(), mark.size(), mark) == 0) {
+                        s.erase(s.size() - mark.size());
+                        cut = true;
+                    }
+                }
+                if (!cut) break;
+            }
+            return s;
+        };
+        line = trim(line);
+        if (line.rfind("§", 0) == 0) {
+            const auto space = line.find_first_of(" \t");
+            line = space == std::string::npos ? std::string{} : trim(line.substr(space));
+        }
+        search_query = line;
+        return Reply::search;
+    };
+    // The results come in a user's turn, as a tool's would, and a new reply
+    // opens after it. Without a chat template they follow in the reply itself.
+    const auto frame = searching ? recall.turn_frame() : PromptRecall::TurnFrame{};
+    const bool framed = !frame.close.empty();
+    // Reads the action's end, then the lines closest to its words, and starts
+    // a new reply after them. The lines fill what the window has left before
+    // the answer's room; the search after which another would not fit is the
+    // last, and after it the reply is the answer whatever it reads. False only
+    // when not even the framing fits.
+    const auto run_search = [&](bool ended) {
+        std::vector<llama_token> feed;
+        if (!ended) feed.push_back(tokens.back());
+        const auto add = [&](const std::vector<llama_token> & ids) { feed.insert(feed.end(), ids.begin(), ids.end()); };
+        if (framed) {
+            add(frame.close);
+            add(frame.user);
+        } else if (ended) {
+            add(text_tokens("\n"));
+        }
+        const std::string again = "[PHOTON] Search again with other words, or write the answer.\n";
+        const std::string done = "[PHOTON] That was the last search. Write the answer now.\n";
+        // _grep's terms: "a|b" or "a b" for either, without quotes.
+        std::vector<std::string> terms;
+        std::string named;
+        if (search_exact) {
+            std::string term;
+            const auto take = [&]() {
+                for (const std::string mark : {"\"", "'", "`", "「", "」", "『", "』", "“", "”"}) {
+                    for (size_t at; (at = term.find(mark)) != std::string::npos;) term.erase(at, mark.size());
+                }
+                if (!term.empty() && std::find(terms.begin(), terms.end(), term) == terms.end()) {
+                    named += (terms.empty() ? "\"" : " or \"") + term + "\"";
+                    terms.push_back(term);
+                }
+                term.clear();
+            };
+            for (size_t i = 0; i < search_query.size(); ++i) {
+                if (search_query[i] == '|' || search_query[i] == ' ' || search_query[i] == '\t') {
+                    take();
+                } else if (search_query.compare(i, 3, "　") == 0) {
+                    take();
+                    i += 2;
+                } else {
+                    term += search_query[i];
+                }
+            }
+            take();
+        }
+        const int count = search_exact ? search_grep_lines : search_lines;
+        const auto head_for = [&](size_t lines, int matched) {
+            if (search_exact) {
+                return "[PHOTON] " + std::to_string(matched) + (matched == 1 ? " line contains " : " lines contain ") +
+                       named + (static_cast<int>(lines) < matched
+                                    ? "; " + std::to_string(lines) + " of them, those with more of the words first:\n"
+                                    : ":\n");
+            }
+            return "[PHOTON] The " + std::to_string(lines) + " lines closest in meaning to \"" + search_query +
+                   "\", closest first:\n";
+        };
+        // What the window can take before the answer's own room, and what
+        // closes a search: its last note and the reply's opening.
+        const int free = bound - room - (static_cast<int>(local.position) - origin) - 1;
+        const int closing = static_cast<int>(std::max(text_tokens(again).size(), text_tokens(done).size())) +
+                            (framed ? static_cast<int>(frame.reply.size()) : 0);
+        const int heading = static_cast<int>(text_tokens(head_for(count, 1000)).size());
+        // A line without a newline gets one after it.
+        const int capacity = std::min(search_capacity, free - static_cast<int>(feed.size()) - heading - closing - count);
+        std::vector<std::pair<int, int>> found;
+        std::string head;
+        bool full = false;
+        int matched = 0;
+        if (search_query.empty() || (search_exact && terms.empty())) {
+            head = std::string("[PHOTON] ") + (search_exact ? "_grep" : "_search") + " needs words to search for.\n";
+        } else if (capacity < search_least_lines) {
+            head = "[PHOTON] There is no room for more searches.\n";
+            full = true;
+        } else {
+            const auto searching_at = Clock::now();
+            if (search_exact) {
+                found = recall.matching_lines(sink, document_end, terms, count, capacity, matched);
+            } else {
+                found = recall.nearest_lines(sink, document_end, search_query, *selector, count, capacity);
+            }
+            search_seconds += std::chrono::duration<double>(Clock::now() - searching_at).count();
+            if (!found.empty()) {
+                head = head_for(found.size(), matched);
+            } else if (search_exact) {
+                head = "[PHOTON] No line contains " + named + ". The text may use other words: try other or " +
+                       "shorter words, or _search.\n";
+            } else {
+                head = "[PHOTON] No lines were found for \"" + search_query + "\".\n";
+            }
+        }
+        add(text_tokens(head));
+        for (const auto & [a, b] : found) {
+            feed.insert(feed.end(), prompt.begin() + a, prompt.begin() + b);
+            if (detokenize(vocab, {prompt[b - 1]}).find('\n') == std::string::npos) add(text_tokens("\n"));
+        }
+        // After this search, another needs its action, its framing and some lines.
+        const int left = free - static_cast<int>(feed.size()) - closing;
+        const int next = search_action_tokens + static_cast<int>(frame.close.size() + frame.user.size()) + heading +
+                         closing + search_grep_lines + search_least_lines;
+        const bool last = full || searches_done + 1 >= search_steps || left < next;
+        add(text_tokens(last ? done : again));
+        if (framed) add(frame.reply);
+        if (local.position - origin + static_cast<int>(feed.size()) + 1 > bound) return false;
+        // The action's own tokens do not use the answer's budget: the held
+        // ones added to it as they came, and this last one now.
+        ++budget;
+        if (ended) tokens.pop_back();
+        local.append(feed.data(), static_cast<int>(feed.size()));
+        current.insert(current.end(), feed.begin(), feed.end());
+        tokens.insert(tokens.end(), feed.begin() + (ended ? 0 : 1), feed.end());
+        answer_begin = static_cast<int>(tokens.size());
+        local_peak = std::max(local_peak, static_cast<int>(local.position) - origin);
+        searches.push_back({{"action", search_exact ? "grep" : "search"}, {"query", search_query},
+                            {"lines", found.size()}, {"matched", search_exact ? matched : static_cast<int>(found.size())}});
+        ++searches_done;
+        answering = last;
+        return true;
+    };
+    const auto reply = [&]() { return std::vector<llama_token>(tokens.begin() + answer_begin, tokens.end()); };
     if (!use_mtp) {
         for (int i = 0; i < budget; ++i) {
             const auto vocabulary = llama_vocab_n_tokens(vocab);
@@ -738,7 +1041,17 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 sampled_first = sampled_last;
             }
             tokens.push_back(token);
-            if (!teacher && (boundary.ends(vocab, token, in_text) || (observe && !observe(tokens)))) {
+            bool hold = false;
+            if (!answering) {
+                const auto kind = read_reply(llama_vocab_is_eog(vocab, token));
+                if (kind == Reply::search && run_search(llama_vocab_is_eog(vocab, token))) {
+                    continue;
+                }
+                hold = kind == Reply::pending;
+                answering = !hold;
+                if (hold) ++budget;
+            }
+            if (!teacher && (boundary.ends(vocab, token, in_text) || (observe && !hold && !observe(reply())))) {
                 stopped = true;
                 break;
             }
@@ -749,7 +1062,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             if (!roll_over()) {
                 local.step(token);
             }
-            local_peak = std::max(local_peak, static_cast<int>(local.position));
+            local_peak = std::max(local_peak, static_cast<int>(local.position) - origin);
         }
     } else {
         const int vocabulary = llama_vocab_n_tokens(vocab);
@@ -783,7 +1096,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             current.push_back(token);
             if (roll_over()) {
                 has_rolled_over = true;
-                local_peak = std::max(local_peak, static_cast<int>(local.position));
+                local_peak = std::max(local_peak, static_cast<int>(local.position) - origin);
                 token = sample_next();
                 pending_hidden = local.hidden();
                 sampled_last = Clock::now();
@@ -804,7 +1117,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 : std::min({hierarchy.mtp_steps, remaining_budget - 1, room_before_rollover, room_in_bound});
             if (k <= 0) {
                 local.step(token);
-                local_peak = std::max(local_peak, static_cast<int>(local.position));
+                local_peak = std::max(local_peak, static_cast<int>(local.position) - origin);
                 token = sample_next();
                 pending_hidden = local.hidden();
                 sampled_last = Clock::now();
@@ -837,7 +1150,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
 
             const llama_pos pos_before = local.position;
             const auto target_logits = local.verify_batch(verify_tokens.data(), k + 1, vocabulary);
-            local_peak = std::max(local_peak, static_cast<int>(local.position));
+            local_peak = std::max(local_peak, static_cast<int>(local.position) - origin);
             ++mtp_verify_batches;
             mtp_drafted += k;
 
@@ -919,9 +1232,17 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         }
     }
     require(local_peak <= bound, "PHOTON local span exceeded its configured bound");
-    json result = {{"mode", "hiergen"}, {"tokens", tokens}, {"text", detokenize(vocab, tokens)},
+    const auto answer = reply();
+    json result = {{"mode", "hiergen"}, {"tokens", answer}, {"text", detokenize(vocab, answer)},
             {"prompt_tokens", prompt.size()}, {"stopped", stopped}, {"prefill_chunks", complete},
             {"prefill_seconds", std::chrono::duration<double>(prefilled - before_prefill).count()},
+            // Parts of prefill: chunk summaries (CPU) and the coarse span, then
+            // choosing the exact lines (CPU) and reading the local window.
+            {"summarize_seconds", summarize_seconds},
+            {"coarse_seconds", std::chrono::duration<double>(coarse_read - before_prefill).count()},
+            {"select_seconds", select_seconds},
+            {"rank_seconds", recall.rank_seconds},
+            {"window_seconds", std::chrono::duration<double>(prefilled - coarse_read).count()},
             {"first_seconds", std::chrono::duration<double>(sampled_first - started).count()},
             {"decode_seconds", std::chrono::duration<double>(sampled_last - sampled_first).count()},
             {"total_seconds", std::chrono::duration<double>(Clock::now() - started).count()},
@@ -937,5 +1258,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         result["mtp_verify_batches"] = mtp_verify_batches;
     }
     if (teacher) result["teacher_nll"] = teacher_nll;
+    if (searching) {
+        // The searches and the lines they read, before the answer.
+        result["searches"] = std::move(searches);
+        result["search_seconds"] = search_seconds;
+        result["search_text"] = detokenize(vocab, {tokens.begin(), tokens.begin() + answer_begin});
+    }
     return result;
 }

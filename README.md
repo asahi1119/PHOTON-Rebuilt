@@ -169,6 +169,31 @@ On the GPU, 48 questions asked about events in work logs in other words than the
 
 On the 20 of the 30 questions above with about 8,000 and 16,000 tokens (`--exact-tokens 2048` and `4096`), neither word vectors nor `--selector` changed the score.
 
+### Let the model search again (`--search`)
+
+The lines kept exact can still miss the one a question needs. With `--search N` (1 to 8), a short note at the end of a long request lets the model write `_search <words>` before it answers. The engine gives back, as a user's turn, the 10 lines of the input closest in meaning to those words (ranked by word vectors, or by `--selector` when it is given), and the model searches again with other words or answers. It may also write `_grep <text>` to get the lines that contain the text exactly (`a|b` for either), as ARC reads an archived document (Dang et al. 2026, arXiv:2607.25066). The question's own line is left out of the results. After N searches it answers. Only the answer is shown. It is off by default (`--search 0`) and does not change an input that is read in full.
+
+~~~sh
+./shino-engine chat .photon/model.photon --device gpu --search 4
+~~~
+
+The 48 questions about the 300-line work log above, with `--exact-tokens 2048`. The first token comes after the searches.
+
+| GPU | Mode | Correct | First token |
+| --- | --- | --- | --- |
+| RTX 4070 | Word vectors | 40/48 | about 2.6 s |
+| 〃 | Word vectors, `--search 4` | 47/48 | about 3.0 s |
+| T4 (Google Colab) | Word vectors | 41/48 | about 9.8 s |
+| 〃 | Word vectors, `--search 4` | 45/48 | about 12.4 s |
+| 〃 | `--selector ...` | 44/48 | about 10.1 s |
+| 〃 | `--selector ... --search 4` | 45/48 | about 12.9 s |
+
+On both GPUs, all 24 questions that look up a locker number in a list were answered with and without `--search`. The model searched 1.1 to 1.2 times per question on average and almost always wrote `_search` (`_grep` once, on the T4).
+
+The note that offers `_grep` changed the words the model searched with ("thanks letter" for "a thank-you message"). On the RTX 4070 it raised `--search 4` from 44/48 (the same engine with the earlier note) to 47/48. On the T4, an earlier version without `_grep` had answered 47/48, so a difference of two or three of these 48 questions is within what changes between GPUs and runs. The questions still missed are rewordings that no search found ("insects' home" for a wasp nest) and near lines the model chose over the right one, even when the right one came first.
+
+On the T4 we also measured 288 questions: these 48 and 240 more rewordings, each over a 300-line log, with `--exact-tokens 2048`. Word vectors alone answered 236/288 (82%); with `--search 4`, 269/288 (93%). Searching turned 36 misses into right answers and 3 right answers into misses. The same engine with only the earlier note answered 268/288, so the note's wording made no difference. Reading the whole log exactly (`--exact-tokens 16384`, about 28 s a question) answered 48 of the 55 questions missed by either of the first two. If it also answers the rest, that is about 281/288, so searching closes about three quarters of the gap to reading everything. Many of the misses after searching searched with the question's own words, such as "building's color" for a line about repainting the walls. One question ("the count of goods differed from the written count") turned out to have three fitting lines in its log.
+
 ### Questions written before the document
 
 In an input longer than `--exact-tokens`, when the last paragraph does not read as a question or request (no "?", "please", "ください" and the like) and the first paragraph does, the first paragraph (through its first blank line, at most 128 tokens) is taken as the question. It stays exact and is repeated at the end of the input, because a question far above the end of a long document is easily lost.
@@ -244,6 +269,7 @@ On first launch, the engine verifies the weights and extracts them to `.photon/b
 | `chat ... --threads 4 --context 8192` | Set CPU threads and the context limit |
 | `chat ... --exact-tokens 8192` | Read prompts up to this length in full, and keep this many of a longer prompt's own tokens (default 8192 on a GPU, 1024 on the CPU; `0` turns it off) |
 | `chat ... --selector Qwen3-Embedding-0.6B-Q8_0.gguf` | In a long prompt, rank the lines closest in meaning to the question with a small embedding model instead of the default word vectors (optional, for a GPU) |
+| `chat ... --search 4` | In a long prompt, let the model search the input by meaning or exact text up to this many times before it answers (default 0: off) |
 | `chat ... --bundle-cache ./cache` | Choose an extraction cache |
 | `python3 converter.py inspect model.gguf` | Show the GGUF architecture and tensor metadata |
 | `/clear` | Clear the current chat history |

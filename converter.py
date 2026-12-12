@@ -123,10 +123,11 @@ def metadata(weights):
             raise ValueError(f"invalid unsigned integer metadata for photon.{name}")
         else:
             info[name]=int(field.contents())
-    for name in ("mtp_steps","mtp_rank"):
+    # groups and reader: sidecars for the latent reader (photon.reader 1, see PHOTON-FORMAT.md).
+    for name in ("mtp_steps","mtp_rank","groups","reader"):
         field=reader.get_field("photon."+name)
         if field is None:
-            info[name]=0 if name=="mtp_steps" else info["rank"]
+            info[name]={"mtp_steps":0,"mtp_rank":info["rank"],"groups":4,"reader":0}[name]
         elif field.types!=[GGUFValueType.UINT32]:
             raise ValueError(f"invalid unsigned integer metadata for photon.{name}")
         else:
@@ -158,12 +159,14 @@ def find_sidecar(source,explicit,directories,required_mtp_steps=0):
 def validate_weights(reader,info,width):
     chunk,prefix,rank,tail=(info[k] for k in ("chunk_size","prefix_tokens","rank","prompt_tail_tokens"))
     mtp_steps,mtp_rank=info.get("mtp_steps",0),info.get("mtp_rank",rank)
-    if not (4<=chunk<=2048 and chunk%4==0 and 2<=prefix<=32 and 1<=rank<=256
+    groups,reader_kind=info.get("groups",4),info.get("reader",0)
+    if not (4<=chunk<=2048 and 1<=groups<=chunk and chunk%groups==0 and reader_kind in (0,1)
+            and 2<=prefix<=32 and 1<=rank<=256
             and 0<=tail<chunk and info["training_steps"]>0
             and 0<=mtp_steps<=4 and (mtp_steps==0 or 1<=mtp_rank<=256)):
         raise ValueError("unsupported HierGen training dimensions")
     shapes={
-        "chunk_weights":(chunk,), "chunk_down":(width*4,rank), "chunk_up":(rank,width),
+        "chunk_weights":(chunk,), "chunk_down":(width*groups,rank), "chunk_up":(rank,width),
         "converter_down":(width,rank), "converter_up":(rank,width*prefix),
         "converter_gate":(width,prefix), "converter_bias":(width,prefix),"embedding_rms":(1,),
     }
@@ -245,7 +248,7 @@ def convert_source(args,source_path,layout):
         # Keep the newest request lines exact and copy matching records back.
         retrieval=args.retrieval_tokens if args.retrieval_tokens is not None else 32
         request=args.request_tokens if args.request_tokens is not None else 0 if inkling_profile else 32
-        hierarchy={k:v for k,v in info.items() if k not in ("rank","mtp_rank") and (k!="mtp_steps" or v>0)}
+        hierarchy={k:v for k,v in info.items() if k not in ("rank","mtp_rank","groups","reader") and (k!="mtp_steps" or v>0)}
         hierarchy.update(weights=str(sidecar),retrieval_tokens=retrieval,
                          tool_context_tokens=768 if inkling_profile else 0,
                          active_turn_tokens=384 if inkling_profile else 0,
