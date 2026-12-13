@@ -48,6 +48,8 @@ public:
         exact_tokens = description.value("exact_tokens", 0);
         search_steps = description.value("search_steps", 0);
         require(search_steps >= 0 && search_steps <= 8, "search_steps must be between 0 and 8");
+        search_guess = description.value("search_guess", false);
+        search_check = description.value("search_check", false);
         require(retrieval_tokens >= 0 && retrieval_tokens <= 64 &&
                     tool_context_tokens >= 0 && tool_context_tokens <= 768 &&
                     active_turn_tokens >= 0 && active_turn_tokens <= 512 &&
@@ -212,6 +214,12 @@ public:
     // How many times the model may search a long prompt's lines by meaning
     // before it answers (hiergen); 0 turns searching off.
     int search_steps = 0;
+    // With searching: the reply always starts with a search for the line the
+    // model expects to find, written as the text would record it (HyDE,
+    // Gao et al. 2022), and its first answer is checked against the lines
+    // that contain it before it is given.
+    bool search_guess = false;
+    bool search_check = false;
     int mtp_steps = 0;
     int mtp_rank = 0;
 
@@ -641,8 +649,16 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // leave room for more, up to search_steps. The room enlarges every
     // request's context: reserving all 4 steps (4,128 tokens) on a 12 GB GPU
     // slowed the first token from about 2.5 s to 12 s.
+    // Guessing: the first search is for a line written as the text would
+    // record it, not in the question's words. Checking: the first answer is
+    // held, and the lines that contain it come back before the answer is given.
+    const bool guessing = searching && hierarchy.search_guess;
+    const bool checking = searching && hierarchy.search_check;
+    constexpr int check_lines = 8, check_capacity = 320, check_answer_tokens = 48, check_framing = 160;
     const int search_room = searching
-        ? std::min(search_steps, 2) * (search_action_tokens + search_capacity + search_framing) : 0;
+        ? std::min(search_steps, 2) * (search_action_tokens + search_capacity + search_framing) +
+              (checking ? check_answer_tokens + check_capacity + check_framing : 0)
+        : 0;
     const int bound = std::max({legacy_bound, chunk + rolling_tail + sink + hierarchy.prefix +
                                           static_cast<int>(header.size()) + std::max(rolling_tail, request) +
                                           4 * hierarchy.retrieval_tokens,
@@ -682,15 +698,21 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     };
     // The search note goes at the end of the request (before its end-of-turn
     // marker) while that is in the window, else after the kept lines.
-    const auto search_note = searching
+    const std::string searches_in_all =
+        std::to_string(search_steps) + (search_steps == 1 ? " search" : " searches") + " in all";
+    const auto search_note = !searching ? std::vector<llama_token>{}
+        : guessing
         ? text_tokens("\n\n[PHOTON] The text above is long, so only some of its lines are shown. "
+                      "Before answering, write one line: _search <the line you expect to find>, written as "
+                      "the text above would record it, in its own words and form, not in the question's "
+                      "words. It shows the " + std::to_string(search_lines) + " lines closest in meaning. "
+                      "You may search again with another guessed line, " + searches_in_all + ". Then answer.")
+        : text_tokens("\n\n[PHOTON] The text above is long, so only some of its lines are shown. "
                       "If a line you need may be missing, first write one line: _search <words> shows the " +
                       std::to_string(search_lines) + " lines closest in meaning to <words>, and _grep <text> "
                       "shows the lines that contain <text> exactly (\"a|b\" for either), to check words the "
-                      "line itself may use. You may search again with other words, " +
-                      std::to_string(search_steps) + (search_steps == 1 ? " search" : " searches") +
-                      " in all. Then answer.")
-        : std::vector<llama_token>{};
+                      "line itself may use. You may search again with other words, " + searches_in_all +
+                      ". Then answer.");
     const int note_end = searching ? recall.request_end() : -1;
     // The prompt lines a search ranks: those the exact window chooses from.
     int document_end = 0;
@@ -1020,7 +1042,126 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         answering = last;
         return true;
     };
+    // Checking the first answer: a number in it is looked up as text ("97"
+    // also shows lines 097 and 197), other answers by meaning. The lines come
+    // back in a user's turn, and the reply after it is the answer, or one more
+    // search when searches are left. Called on the answer's end-of-turn token;
+    // false when the check does not fit, and the answer is then given as is.
+    bool check_pending = checking;
+    const auto run_check = [&]() {
+        check_pending = false;
+        std::string answer = detokenize(vocab, {tokens.begin() + answer_begin, tokens.end() - 1});
+        const auto a = answer.find_first_not_of(" \t\r\n");
+        answer = a == std::string::npos ? std::string{} : answer.substr(a, answer.find_last_not_of(" \t\r\n") + 1 - a);
+        if (answer.empty() || !framed) return false;
+        std::string number;
+        for (const char c : answer) {
+            if (c >= '0' && c <= '9') {
+                number += c;
+            } else if (!number.empty()) {
+                break;
+            }
+        }
+        // Leading zeros dropped: "097" is found in "097" and "97" alike.
+        while (number.size() > 1 && number[0] == '0') number.erase(0, 1);
+        std::vector<llama_token> feed;
+        const auto add = [&](const std::vector<llama_token> & ids) { feed.insert(feed.end(), ids.begin(), ids.end()); };
+        add(frame.close);
+        add(frame.user);
+        const int free = bound - room - (static_cast<int>(local.position) - origin) - 1;
+        const bool more = searches_done < search_steps;
+        const std::string ask = "[PHOTON] Does one of these lines answer the question? If so, write that answer " +
+                                std::string(more ? "again. If not, write _search <the line you expect to find> to "
+                                                   "look again, or the right answer.\n"
+                                                 : "again. If not, write the right answer.\n");
+        const int closing = static_cast<int>(text_tokens(ask).size() + frame.reply.size());
+        const auto shown = answer.size() > 80 ? answer.substr(0, 80) + "..." : answer;
+        const std::string what = number.empty() ? "closest in meaning to it" : "that contain \"" + number + "\"";
+        const int heading = static_cast<int>(text_tokens("[PHOTON] Check your answer \"" + shown + "\" against the "
+                                                         "text. The 8 lines " + what + ":\n").size());
+        const int capacity = std::min(check_capacity, free - static_cast<int>(feed.size()) - heading - closing -
+                                                         check_lines);
+        if (capacity < search_least_lines) return false;
+        const auto checking_at = Clock::now();
+        int matched = 0;
+        std::vector<std::pair<int, int>> found;
+        if (number.empty()) {
+            found = recall.nearest_lines(sink, document_end, answer, *selector, check_lines, capacity);
+        } else {
+            // Lines where the number stands whole ("097" for 97) first, then
+            // those where it is part of a longer one, each in the text's order.
+            const auto lines = recall.prompt_lines(sink, document_end);
+            std::vector<size_t> whole, part;
+            for (size_t k = 0; k < lines.size(); ++k) {
+                const auto & text = lines[k].text;
+                bool any = false, exact = false;
+                for (size_t i = 0; i < text.size();) {
+                    if (text[i] < '0' || text[i] > '9') {
+                        ++i;
+                        continue;
+                    }
+                    size_t j = i;
+                    while (j < text.size() && text[j] >= '0' && text[j] <= '9') ++j;
+                    auto run = text.substr(i, j - i);
+                    if (run.find(number) != std::string::npos) any = true;
+                    while (run.size() > 1 && run[0] == '0') run.erase(0, 1);
+                    if (run == number) exact = true;
+                    i = j;
+                }
+                if (exact) {
+                    whole.push_back(k);
+                } else if (any) {
+                    part.push_back(k);
+                }
+            }
+            matched = static_cast<int>(whole.size() + part.size());
+            whole.insert(whole.end(), part.begin(), part.end());
+            int used = 0;
+            for (const size_t k : whole) {
+                const int size = lines[k].end - lines[k].begin;
+                if (static_cast<int>(found.size()) >= check_lines || used + size > capacity) break;
+                found.push_back({lines[k].begin, lines[k].end});
+                used += size;
+            }
+        }
+        search_seconds += std::chrono::duration<double>(Clock::now() - checking_at).count();
+        std::string head;
+        if (found.empty()) {
+            head = "[PHOTON] Check your answer \"" + shown + "\" against the text: no line " +
+                   (number.empty() ? "is close to it" : "contains \"" + number + "\"") + ".\n";
+        } else {
+            head = "[PHOTON] Check your answer \"" + shown + "\" against the text. The " + std::to_string(found.size()) +
+                   (found.size() == 1 ? " line " : " lines ") + what + ":\n";
+        }
+        add(text_tokens(head));
+        for (const auto & [b, e] : found) {
+            feed.insert(feed.end(), prompt.begin() + b, prompt.begin() + e);
+            if (detokenize(vocab, {prompt[e - 1]}).find('\n') == std::string::npos) add(text_tokens("\n"));
+        }
+        add(text_tokens(ask));
+        add(frame.reply);
+        if (local.position - origin + static_cast<int>(feed.size()) + 1 > bound) return false;
+        tokens.pop_back();
+        local.append(feed.data(), static_cast<int>(feed.size()));
+        current.insert(current.end(), feed.begin(), feed.end());
+        tokens.insert(tokens.end(), feed.begin(), feed.end());
+        answer_begin = static_cast<int>(tokens.size());
+        local_peak = std::max(local_peak, static_cast<int>(local.position) - origin);
+        searches.push_back({{"action", "check"}, {"query", answer}, {"lines", found.size()},
+                            {"matched", number.empty() ? static_cast<int>(found.size()) : matched}});
+        answering = !more;
+        return true;
+    };
     const auto reply = [&]() { return std::vector<llama_token>(tokens.begin() + answer_begin, tokens.end()); };
+    // Guessing: the reply opens with the search action, so the first thing the
+    // model writes is the line it expects.
+    if (guessing && !response.active()) {
+        const auto opening = text_tokens("_search");
+        local.append(opening.data(), static_cast<int>(opening.size()));
+        current.insert(current.end(), opening.begin(), opening.end());
+        tokens.insert(tokens.end(), opening.begin(), opening.end());
+        local_peak = std::max(local_peak, static_cast<int>(local.position) - origin);
+    }
     if (!use_mtp) {
         for (int i = 0; i < budget; ++i) {
             const auto vocabulary = llama_vocab_n_tokens(vocab);
@@ -1050,6 +1191,18 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 hold = kind == Reply::pending;
                 answering = !hold;
                 if (hold) ++budget;
+            }
+            // The first answer is held until it ends, then checked. One longer
+            // than check_answer_tokens is given unchecked.
+            if (answering && check_pending) {
+                if (llama_vocab_is_eog(vocab, token)) {
+                    if (run_check()) continue;
+                } else if (static_cast<int>(tokens.size()) - answer_begin < check_answer_tokens) {
+                    hold = true;
+                    ++budget;
+                } else {
+                    check_pending = false;
+                }
             }
             if (!teacher && (boundary.ends(vocab, token, in_text) || (observe && !hold && !observe(reply())))) {
                 stopped = true;

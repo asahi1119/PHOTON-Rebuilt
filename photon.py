@@ -124,8 +124,16 @@ def chat_command(argv):
                              "of their own tokens (default: 8192 on a GPU, 1024 on the CPU, 0 turns it off)")
     parser.add_argument("--selector",type=Path,
                         help="Qwen3-Embedding GGUF that ranks lines of a long prompt by meaning for the exact window")
+    parser.add_argument("--selector-resident",action="store_true",
+                        help="with --selector: keep the embedding model loaded between rankings (faster, uses GPU memory)")
+    parser.add_argument("--line-rewrites",type=Path,
+                        help='JSON {"line": ["rewrite", ...]}: lines are also ranked by their rewrites in other words')
     parser.add_argument("--search",type=int,default=0,
                         help="times the model may search a long prompt's lines by meaning before it answers (0-8)")
+    parser.add_argument("--search-guess",action="store_true",
+                        help="with --search: always search first, for the line the model expects to find")
+    parser.add_argument("--search-check",action="store_true",
+                        help="with --search: show the lines that contain the first answer, then answer again")
     parser.add_argument("--prompt")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     args=parser.parse_args(argv)
@@ -138,14 +146,25 @@ def chat_command(argv):
         parser.error("--exact-tokens must be 0 or between 256 and 1048576")
     if args.selector is not None and not args.selector.is_file():
         parser.error(f"selector model not found: {args.selector}")
+    if args.selector_resident and args.selector is None:
+        parser.error("--selector-resident needs --selector")
+    if args.line_rewrites is not None and not args.line_rewrites.is_file():
+        parser.error(f"line rewrites not found: {args.line_rewrites}")
     if not 0<=args.search<=8:
         parser.error("--search must be between 0 and 8")
+    if (args.search_guess or args.search_check) and not args.search:
+        parser.error("--search-guess and --search-check need --search")
     if "hierarchy" in config:
         config["hierarchy"]["exact_tokens"]=exact
         if args.selector is not None:
             config["hierarchy"]["selector"]=str(args.selector.resolve())
+            config["hierarchy"]["selector_resident"]=args.selector_resident
+        if args.line_rewrites is not None:
+            config["hierarchy"]["line_rewrites"]=str(args.line_rewrites.resolve())
         if args.search:
             config["hierarchy"]["search_steps"]=args.search
+            config["hierarchy"]["search_guess"]=args.search_guess
+            config["hierarchy"]["search_check"]=args.search_check
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render)
     return 0

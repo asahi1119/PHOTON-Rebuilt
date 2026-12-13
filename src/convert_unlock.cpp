@@ -973,7 +973,7 @@ public:
     // Cosine similarity of each text to the query. Vectors are kept by text,
     // so another question about the same document embeds only the question.
     std::vector<float> scores(const std::string & query, const std::vector<std::string> & texts) override {
-        const std::string instructed = "Instruct: Given a question, retrieve the passage that answers it\nQuery:" + query;
+        const std::string instructed = "Instruct: " + instruction + "\nQuery:" + query;
         // A long session reads many documents; start over rather than grow without bound.
         if (vectors.size() + texts.size() + 1 > max_vectors) vectors.clear();
         std::vector<const std::string *> missing;
@@ -1012,27 +1012,31 @@ private:
 
     void embed(const std::vector<const std::string *> & texts) {
         QuietLog quiet;
-        const auto model = load_model(path, gpu);
+        // Kept loaded between rankings when there is room for it (resident).
+        Model loaded(nullptr, llama_model_free);
+        if (!resident) loaded = load_model(path, gpu);
+        else if (!kept) kept = load_model(path, gpu);
+        llama_model * model = resident ? kept.get() : loaded.get();
         auto params = llama_context_default_params();
         params.n_ctx = params.n_batch = params.n_ubatch = batch_tokens;
         params.n_seq_max = sequences;
         params.kv_unified = true;
         params.embeddings = true;
         params.pooling_type = LLAMA_POOLING_TYPE_LAST;
-        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), params), llama_free);
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model, params), llama_free);
         require(bool(ctx), "could not allocate the PHOTON selector context");
         std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(llama_batch_ext_init(ctx.get()),
                                                                                  llama_batch_ext_free);
         require(bool(batch), "could not allocate the PHOTON selector batch");
-        const auto end = tokens(model.get(), "<|endoftext|>", true);
+        const auto end = tokens(model, "<|endoftext|>", true);
         std::vector<std::vector<llama_token>> inputs;
         for (const auto * text : texts) {
-            auto ids = tokens(model.get(), *text, false);
+            auto ids = tokens(model, *text, false);
             if (ids.size() > 255) ids.resize(255);
             ids.push_back(end.front());
             inputs.push_back(std::move(ids));
         }
-        const int width = llama_model_n_embd(model.get());
+        const int width = llama_model_n_embd(model);
         for (size_t first = 0; first < inputs.size();) {
             llama_memory_clear(llama_get_memory(ctx.get()), true);
             llama_batch_ext_clear(batch.get());
@@ -1079,12 +1083,25 @@ private:
         return ids;
     }
 
+public:
+    // The task the query vector is made for (Qwen3-Embedding's instruction).
+    // On 288 reworded questions about 300-line logs (Colab L4, exact 2,048,
+    // up to 4 searches) the 4B model answered 286 with this one and 278 with
+    // Qwen's generic "Given a question, retrieve the passage that answers it";
+    // the main model's word vectors answered 272.
+    std::string instruction = "Given a question that describes something in other, everyday words, "
+                              "retrieve the line of the text that records it";
+    // Keep the model loaded between rankings (on a card with room for it).
+    bool resident = false;
+
+private:
     static constexpr int batch_tokens = 2048;
     static constexpr int sequences = 128;
     static constexpr size_t max_vectors = 20000;  // about 80 MB of 1,024-wide vectors
     fs::path path;
     bool gpu;
     std::unordered_map<std::string, std::vector<float>> vectors;
+    Model kept{nullptr, llama_model_free};
 };
 
 // The main model's own word vectors: each line is the mean of its tokens'
@@ -1308,6 +1325,53 @@ private:
     std::ifstream file;
     MappedFile mapped;
     std::vector<Table> tables;
+};
+
+// Lines with rewrites in other words (doc2query, Nogueira et al. 2019): a line
+// scores as its closest text, itself or one of its rewrites. A rewrite belongs
+// to every text that contains its line's words, so a line split into sentences
+// keeps them. The file is a JSON object {"<line words>": ["<rewrite>", ...]}.
+class AliasRanker : public LineRanker {
+public:
+    AliasRanker(LineRanker & inner, const fs::path & path) : inner(inner) {
+        std::ifstream file(path, std::ios::binary);
+        require(bool(file), "could not open the line rewrites");
+        const auto table = json::parse(file);
+        for (const auto & [line, rewrites] : table.items()) {
+            if (line.size() >= 6) entries.push_back({line, rewrites.get<std::vector<std::string>>()});
+        }
+    }
+
+    double share() const override { return inner.share(); }
+
+    std::vector<float> scores(const std::string & query, const std::vector<std::string> & texts) override {
+        std::vector<std::string> all(texts);
+        std::vector<size_t> owner;
+        for (size_t i = 0; i < texts.size(); ++i) {
+            for (const auto & entry : entries) {
+                if (texts[i].find(entry.line) == std::string::npos) continue;
+                for (const auto & rewrite : entry.rewrites) {
+                    all.push_back(rewrite);
+                    owner.push_back(i);
+                }
+                break;
+            }
+        }
+        auto result = inner.scores(query, all);
+        for (size_t k = 0; k < owner.size(); ++k) {
+            result[owner[k]] = std::max(result[owner[k]], result[texts.size() + k]);
+        }
+        result.resize(texts.size());
+        return result;
+    }
+
+private:
+    struct Entry {
+        std::string line;
+        std::vector<std::string> rewrites;
+    };
+    LineRanker & inner;
+    std::vector<Entry> entries;
 };
 
 class PromptRecall {
@@ -3292,10 +3356,19 @@ public:
                 if (const auto found = description.find("selector");
                         found != description.end() && found->is_string() && !found->get<std::string>().empty()) {
                     selector = std::make_unique<Selector>(fs::u8path(found->get<std::string>()), cuda);
+                    selector->instruction = description.value("selector_instruction", selector->instruction);
+                    selector->resident = description.value("selector_resident", false);
                 }
                 // Otherwise the main model's own word vectors rank the lines.
                 if (!selector && description.value("word_vectors", true)) {
                     word_vectors = std::make_unique<WordVectors>(weights.path, llama_model_get_vocab(model.get()));
+                }
+                // Rewrites of the lines, ranked with them.
+                if (const auto found = description.find("line_rewrites");
+                        found != description.end() && found->is_string() && !found->get<std::string>().empty()) {
+                    LineRanker * inner = selector ? static_cast<LineRanker *>(selector.get()) : word_vectors.get();
+                    require(inner != nullptr, "line_rewrites needs a selector or word vectors");
+                    rewrites = std::make_unique<AliasRanker>(*inner, fs::u8path(found->get<std::string>()));
                 }
             }
         }
@@ -3307,6 +3380,7 @@ public:
     int exact_override = -1;
     std::unique_ptr<Selector> selector;
     std::unique_ptr<WordVectors> word_vectors;
+    std::unique_ptr<AliasRanker> rewrites;
     // Offline studies turn the word-vector ranking off, or set the ranked
     // share of the budget (-1: the ranker's own), to compare.
     bool word_ranking = true;
@@ -3332,8 +3406,9 @@ public:
             }
             return hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
                            observe, std::move(starts), nullptr, sampling, exact,
-                           selector ? static_cast<LineRanker *>(selector.get())
-                                    : word_ranking ? word_vectors.get() : nullptr,
+                           rewrites ? static_cast<LineRanker *>(rewrites.get())
+                           : selector ? static_cast<LineRanker *>(selector.get())
+                                      : word_ranking ? word_vectors.get() : nullptr,
                            ranker_share, learned->search_steps);
         }
         if (retrofit) {
@@ -4039,6 +4114,26 @@ static int worker_main(int argc, char ** argv) {
             llama_backend_init();
             run(receive_bundle_config(), argument(argv[2], 1, 4096),
                 argument(argv[3], 1, 256), gpu_device(device));
+            llama_backend_free();
+        } else if ((argc == 3 || argc == 4) && std::string(argv[1]) == "rank-words") {
+            // Offline ranking studies: each stdin line {"query", "texts"} gets
+            // {"scores"} from the model's word vectors, as _search ranks lines.
+            llama_backend_init();
+            auto params = llama_model_default_params();
+            params.vocab_only = true;
+            Model vocabulary(llama_model_load_from_file(argv[2], params), llama_model_free);
+            require(bool(vocabulary), "could not load the model's vocabulary");
+            WordVectors words(fs::u8path(argv[2]), llama_model_get_vocab(vocabulary.get()));
+            std::unique_ptr<AliasRanker> rewritten;
+            if (argc == 4) rewritten = std::make_unique<AliasRanker>(words, fs::u8path(argv[3]));
+            LineRanker & ranker = rewritten ? static_cast<LineRanker &>(*rewritten) : words;
+            for (std::string line; std::getline(std::cin, line);) {
+                if (line.empty()) continue;
+                const auto request = json::parse(line);
+                const auto scores = ranker.scores(request.at("query").get<std::string>(),
+                                                  request.at("texts").get<std::vector<std::string>>());
+                std::cout << json{{"scores", scores}}.dump() << std::endl;
+            }
             llama_backend_free();
         } else if (argc == 5 && std::string(argv[1]) == "serve-internal") {
             const std::string device = argv[4];

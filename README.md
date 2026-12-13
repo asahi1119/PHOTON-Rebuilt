@@ -150,6 +150,9 @@ When a question uses other words than the document (the document says "a water p
 
 - By default, the main model's own word vectors (its input and output embedding tables) measure how close each line is to the question, and the closest lines fill half of the exact tokens. This needs no download and no GPU; a 1,000-line document takes about 0.2 seconds on the CPU.
 - With a small embedding model given to `--selector`, closeness is measured more accurately, and the closest lines fill three eighths of the exact tokens. The model is `Qwen3-Embedding-0.6B-Q8_0.gguf` from [Qwen/Qwen3-Embedding-0.6B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF) (about 640 MB). It is loaded only while it ranks the lines and freed right after, so it holds no GPU memory between requests. Another question about the same document reuses the vectors of its lines. On the CPU one ranking takes tens of seconds, so use it with a GPU.
+- With GPU memory to spare, the larger `Qwen3-Embedding-4B-Q8_0.gguf` from [Qwen/Qwen3-Embedding-4B-GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF) (about 4.3 GB) also works. `--selector-resident` keeps the embedding model loaded instead of loading it for every ranking: faster, but it holds GPU memory. On an L4 with `--exact-tokens 2048` the peak GPU memory was about 9.8 GB with word vectors, 10.7 GB with the 0.6B model kept loaded and 14.5 GB with the 4B one, so the 4B model does not fit a 12 GB GPU.
+- The embedding model gets an instruction made for reworded questions: "Given a question that describes something in other, everyday words, retrieve the line of the text that records it" (chosen on the 288 questions in the `--search` section below; the `--selector` numbers in the tables before them used Qwen's generic instruction).
+- `--line-rewrites FILE.json` takes `{"line": ["rewrite", ...]}`, and each line is ranked by whichever of itself and its rewrites is closest to the question (doc2query, Nogueira et al. 2019). The rewrites are made beforehand with another model.
 
 ~~~sh
 ./shino-engine chat .photon/model.photon --device gpu --selector Qwen3-Embedding-0.6B-Q8_0.gguf
@@ -193,6 +196,21 @@ On both GPUs, all 24 questions that look up a locker number in a list were answe
 The note that offers `_grep` changed the words the model searched with ("thanks letter" for "a thank-you message"). On the RTX 4070 it raised `--search 4` from 44/48 (the same engine with the earlier note) to 47/48. On the T4, an earlier version without `_grep` had answered 47/48, so a difference of two or three of these 48 questions is within what changes between GPUs and runs. The questions still missed are rewordings that no search found ("insects' home" for a wasp nest) and near lines the model chose over the right one, even when the right one came first.
 
 On the T4 we also measured 288 questions: these 48 and 240 more rewordings, each over a 300-line log, with `--exact-tokens 2048`. Word vectors alone answered 236/288 (82%); with `--search 4`, 269/288 (93%). Searching turned 36 misses into right answers and 3 right answers into misses. The same engine with only the earlier note answered 268/288, so the note's wording made no difference. Reading the whole log exactly (`--exact-tokens 16384`, about 28 s a question) answered 48 of the 55 questions missed by either of the first two. If it also answers the rest, that is about 281/288, so searching closes about three quarters of the gap to reading everything. Many of the misses after searching searched with the question's own words, such as "building's color" for a line about repainting the walls. One question ("the count of goods differed from the written count") turned out to have three fitting lines in its log.
+
+Most misses were questions for which no search put the right line in the top 10 ("the care that makes the floor shine" for a line about waxing the floor). So we measured the same 288 questions with other rankings on an L4 (Google Colab), with `--exact-tokens 2048` and `--search 4`.
+
+| Ranking | Right | First token |
+| --- | --- | --- |
+| Word vectors | 272/288 | about 4.4 s |
+| Word vectors, `--line-rewrites` (three rewrites of each line by Qwen3-8B) | 279/288 | about 4.4 s |
+| `--selector` 0.6B (about 4.4 s with `--selector-resident`) | 283/288 | about 5.0 s |
+| `--selector` 4B, Qwen's generic instruction | 278/288 | about 4.4 s |
+| `--selector` 4B `--selector-resident` | 286/288 | about 4.4 s |
+| 〃, no `--search` | 283/288 | about 3.4 s |
+| 〃, `--exact-tokens 1024` | 283/288 | about 3.0 s |
+| `--selector` 8B | 285/288 | about 9.5 s |
+
+With the 4B model, 14 misses of word vectors became right answers and no right answer became a miss. It also beats reading the whole log (about 281/288). The instruction, however, was chosen from three on these 288 questions. On questions not used to choose it (48 over 1,000-line logs and the 24 locker questions), word vectors answered 44/48 and 24/24 and the 4B model 45/48 and 24/24: no difference.
 
 ### Questions written before the document
 
@@ -269,6 +287,8 @@ On first launch, the engine verifies the weights and extracts them to `.photon/b
 | `chat ... --threads 4 --context 8192` | Set CPU threads and the context limit |
 | `chat ... --exact-tokens 8192` | Read prompts up to this length in full, and keep this many of a longer prompt's own tokens (default 8192 on a GPU, 1024 on the CPU; `0` turns it off) |
 | `chat ... --selector Qwen3-Embedding-0.6B-Q8_0.gguf` | In a long prompt, rank the lines closest in meaning to the question with a small embedding model instead of the default word vectors (optional, for a GPU) |
+| `chat ... --selector ... --selector-resident` | Keep the embedding model loaded (faster, but it keeps holding GPU memory) |
+| `chat ... --line-rewrites FILE.json` | Also rank each line by rewrites of it made beforehand |
 | `chat ... --search 4` | In a long prompt, let the model search the input by meaning or exact text up to this many times before it answers (default 0: off) |
 | `chat ... --bundle-cache ./cache` | Choose an extraction cache |
 | `python3 converter.py inspect model.gguf` | Show the GGUF architecture and tensor metadata |
