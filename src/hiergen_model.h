@@ -164,6 +164,14 @@ public:
         return rows;
     }
 
+    bool has_learned_converter() const {
+        const auto any_nz = [](const std::vector<float> & v) {
+            return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
+        };
+        return any_nz(chunk_down) || any_nz(chunk_up) ||
+               any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
+    }
+
     bool has_mtp() const {
         return mtp_steps > 0;
     }
@@ -581,7 +589,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     const TokenObserver & observe, ResponseStarts starts,
                     const std::vector<llama_token> * teacher = nullptr, SamplingParams sampling = {},
                     int exact = 0, LineRanker * selector = nullptr, double selector_share = -1,
-                    int search_steps = 0) {
+                    int search_steps = 0, RenderedUserSpan rendered = {}, bool header_first = false,
+                    int inkling_header_begin = -1) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -604,10 +613,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // exact from the first answer token on. Without one, they return only
     // after the local window rolls over, as in earlier bundles.
     const int request = tools.empty() ? hierarchy.request_tokens : 0;
-    PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0);
+    PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0, rendered);
     recall.selector_share = selector_share;
+    const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
     const int instruction_start = request ? recall.request_start(request)
-                                  : rolling_tail ? recall.last_instruction_start(rolling_tail) : length;
+                                  : instruction_budget ? recall.last_instruction_start(instruction_budget) : length;
     // With an exact budget, the local window keeps that many of the prompt's
     // own tokens (PromptRecall::extract), including the framing of each turn.
     // Generated text then stays exact until the window is full, rather than
@@ -660,7 +670,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
               (checking ? check_answer_tokens + check_capacity + check_framing : 0)
         : 0;
     const int bound = std::max({legacy_bound, chunk + rolling_tail + sink + hierarchy.prefix +
-                                          static_cast<int>(header.size()) + std::max(rolling_tail, request) +
+                                          static_cast<int>(header.size()) + std::max(instruction_budget + 16, request) +
                                           4 * hierarchy.retrieval_tokens,
                                 keep_lines ? sink + hierarchy.prefix + exact + room + search_room : 0});
     // The question terms that rank archived lines: the request's last lines.
@@ -682,6 +692,14 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     Session & local = *local_span;
     const auto before_prefill = Clock::now();
     ResponsePrefix response(std::move(starts));
+    // Upstream's path (alpha 1.4): no request budget, no exact window and no
+    // latent reader. The user's header stays exact, optionally ahead of the
+    // latents (header_first).
+    const bool upstream_path = !request && !keep_lines && !read_all;
+    const auto user_header = recall.user_header_range();
+    const int user_hdr_begin = user_header.first;
+    const int user_hdr_end = user_header.second;
+    const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
     int archived = archive;
     int copied = 0;
     // Each batch reads every weight once, so exact tokens go in one batch.
@@ -716,7 +734,65 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int note_end = searching ? recall.request_end() : -1;
     // The prompt lines a search ranks: those the exact window chooses from.
     int document_end = 0;
+    int header_first_rebuilds = 0;
+    std::vector<llama_token> header_first_ids;
+    const auto apply_upstream = [&](const std::vector<llama_token> & recent) {
+        local.reset();
+        if (!tools.empty()) {
+            local.append(tools.data(), tools.size());
+        }
+        const int hdr_stop = std::min(user_hdr_end, archived);
+        const bool has_header = hdr_stop > user_hdr_begin;
+        bool moved_header = false;
+        if (use_latent_prefix) {
+            const auto prefix_latents = hierarchy.condition(coarse.hidden());
+            const bool non_zero_prefix = std::any_of(prefix_latents.begin(), prefix_latents.end(),
+                [](const std::vector<float> & row) {
+                    return std::any_of(row.begin(), row.end(), [](float v) { return v != 0.0f; });
+                });
+            if (non_zero_prefix) {
+                if (header_first && tools.empty() && turn.prefix.empty()) {
+                    if (has_header && hdr_stop == user_hdr_end && rendered.end > rendered.begin) {
+                        local.append(prompt.data() + user_hdr_begin, hdr_stop - user_hdr_begin);
+                        moved_header = true;
+                        header_first_ids.assign(prompt.begin() + user_hdr_begin, prompt.begin() + hdr_stop);
+                        ++header_first_rebuilds;
+                    } else if (inkling_header_begin >= 0 &&
+                               inkling_header_begin + 2 <= std::min(archived, instruction_start)) {
+                        local.append(prompt.data() + inkling_header_begin, 2);
+                        header_first_ids.assign(prompt.begin() + inkling_header_begin,
+                                                prompt.begin() + inkling_header_begin + 2);
+                        ++header_first_rebuilds;
+                    }
+                }
+                local.prefill_latents(prefix_latents, false, use_mtp);
+            }
+        }
+        origin = 0;
+        window.assign(turn.prefix.begin(), turn.prefix.end());
+        if (has_header && !moved_header) {
+            window.insert(window.end(), prompt.begin() + user_hdr_begin, prompt.begin() + hdr_stop);
+        }
+        const int search_end = std::min(archived, instruction_start);
+        const auto selecting = Clock::now();
+        const auto recovered = recall.retrieve_records(search_end);
+        select_seconds += std::chrono::duration<double>(Clock::now() - selecting).count();
+        window.insert(window.end(), recovered.begin(), recovered.end());
+        const int inst_copy_start = std::max(instruction_start, user_hdr_end);
+        if (archived > inst_copy_start) {
+            window.insert(window.end(), prompt.begin() + inst_copy_start, prompt.begin() + archived);
+        }
+        window.insert(window.end(), recent.begin(), recent.end());
+        if (!window.empty()) {
+            local.append(window.data(), static_cast<int>(window.size()));
+        }
+        copied = std::max(copied, static_cast<int>(recovered.size()));
+    };
     const auto apply_parent = [&](bool rollover, const std::vector<llama_token> & recent) {
+        if (upstream_path) {
+            apply_upstream(recent);
+            return;
+        }
         if (read_all) {
             local.copy_from(coarse);
         } else {
@@ -1409,6 +1485,12 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         result["mtp_drafted"] = mtp_drafted;
         result["mtp_accepted"] = mtp_accepted;
         result["mtp_verify_batches"] = mtp_verify_batches;
+    }
+    if (rendered.end > rendered.begin)
+        result["rendered_user_span_tokens"] = rendered.end - rendered.begin;
+    if (header_first) {
+        result["header_first_rebuilds"] = header_first_rebuilds;
+        result["header_first_ids"] = header_first_ids;
     }
     if (teacher) result["teacher_nll"] = teacher_nll;
     if (searching) {

@@ -26,7 +26,9 @@ python3 build.py --engine /path/to/ShinoEngine
 python3 run.py /path/to/Inkling2-mini-unlock-PHOTON.photon --engine /path/to/ShinoEngine
 ~~~
 
-The [benchmark provenance](provenance.json) records the original executable, model profile, and linked library hashes.
+The [benchmark provenance](provenance.json) records the original executable, model profile, and linked library hashes. It describes the historical benchmark; see [SHA256SUMS](SHA256SUMS) for the current worker sources.
+
+When multiple CUDA GPUs are visible, the worker uses all of them and splits the model by layer, weighted by free memory. Loop-expanded models are split over their physical blocks so every GPU receives weights. Set `CUDA_VISIBLE_DEVICES` before launch to restrict the visible GPUs.
 
 ## Application interface
 

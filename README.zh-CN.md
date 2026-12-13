@@ -5,21 +5,29 @@
 PHOTON Rebuilt 是参考公开发表的 PHOTON 论文独立实现的项目。  
 这是非官方实现，并非富士通的官方项目。
 
-[English](README.md) · [日本語](README.ja.md) · [更新日志](CHANGELOG.md) · [致谢](CREDITS.md)
+[English](README.md) · [日本語](README.ja.md) · [更新日志](CHANGELOG.md) · [致谢](CREDITS.md) · [PHOTON-Adapter](PHOTON-ADAPTER.md)
 
 PHOTON Rebuilt 将兼容的 GGUF 文本模型转换为 `.photon` 模型包，以便通过 PHOTON HierGen 在本地运行。**Shino Engine** 是加载这些模型包的运行时。模型包包含原模型权重、层级附加权重和运行配置。原模型权重按原字节保存。
 
-## α1.2（试验版）
+## α1.4 (experimental prerelease)
 
-α1.2 新增 Windows CUDA 构建。贡献者已在 Windows 11 ARM64 上验证，Windows x64 尚未验证。详见[更新日志](CHANGELOG.md)。
+[α1.4 发布说明](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4-alpha) · [更新日志](CHANGELOG.md)
 
-α1.1.1 新增 Apple Silicon CPU 构建、Windows ARM64 与 Vulkan 支持，并更新了校准和诊断测试。详见[更新日志](CHANGELOG.md)。
+可用以下选项让已归档的用户角色标头先于训练好的 HierGen 潜在前缀进入局部解码器。
 
-α1.1 新增对公开 Inkling `.photon` 示例模型的 Linux CUDA 推理支持。请参阅 [CUDA 安装说明](CUDA.md)。
+```bash
+python photon.py chat model.photon --header-first
+```
+
+此选项需要新版 worker 和含已训练转换器的模型包。默认行为和内置检索保持不变。已测试的 Inkling 路径添加两个聊天模板的角色标记。未压缩的短输入以及保留工具声明或当前轮次前缀的输入沿用原有路径。
+
+在先前评估过的 60 道 LongBench v2 开发题上，公开 CLI 的正确数从 α1.3 的 15 道增至启用 `--header-first` 的 α1.4 的 19 道（+6.67 个百分点，配对 95% 区间 −1.67 至 +16.67）。通用准确率提升仍待验证。[冻结研究版的复现步骤](research/header-first-replay/)使用独立的 worker、完整任务标头和指定的原文恢复范围。
+
+旧版本的变更请参阅[更新日志](CHANGELOG.md)。
 
 这是试验版，可能会出现故障。
 
-目前已确认以下问题：
+目前已确认以下问题与限制：
 
 - 转换器可能无法正确转换某些模型，导致转换后的模型回答质量下降。
 - 推理引擎的问题可能导致长文阅读理解的准确率下降（[阅读长文](#阅读长文--exact-tokens)中的设置已有所改善）。
@@ -55,6 +63,22 @@ Linux CPU 版可使用公开的 llama.cpp 源码构建。[用于基准测试的 
 ## Linux 环境准备（CUDA）
 
 按照 [Linux CUDA 安装说明](CUDA.md) 从公开源码构建示例模型的后端。
+
+## 使用多块 GPU
+
+指定 `--device cuda` 后，Shino Engine 会使用原生后端可见的全部 CUDA GPU，并按层拆分模型。默认会根据各 GPU 的空闲显存自动分配，因此不同容量的 GPU 混用也无需额外参数。对于通过循环层扩展逻辑层数的模型，会按物理块分配，避免权重全部集中到第一块 GPU。若要限制可见的 GPU，请在启动前设置 `CUDA_VISIBLE_DEVICES`。
+
+~~~sh
+./shino-engine devices
+./shino-engine chat model.photon --device cuda
+./shino-engine chat model.photon --device cuda --split-mode none --main-gpu 1
+~~~
+
+- `devices` 列出原生程序检测到的推理后端与 GPU。
+- `--gpu-layers N` 指定放到 GPU 上的层数，默认加载全部层。
+- `--split-mode layer|none` 选择多 GPU 拆分方式，默认 `layer` 最稳妥；`none` 表示只用一块 GPU。
+- `--main-gpu N` 指定 `--split-mode none` 时使用的 GPU。
+- `--tensor-split W0,W1` 覆盖自动分配比例（高级）。数值对应 llama.cpp 的逻辑层数，循环层模型会扩展逻辑层，因此通常自动分配更合适。
 
 ## macOS 环境准备（Apple Silicon CPU）
 
@@ -275,8 +299,11 @@ PHOTON 把长输入每 64 个 token 汇总成一个潜在向量来加快阅读�
 | `--output model.photon` | 指定转换后的文件名 |
 | `--output-dir ./models` | 指定转换输出目录 |
 | `--sidecar hierarchy.gguf` | 指定转换使用的层级权重 |
+| `./shino-engine devices` | 列出检测到的推理设备与 GPU |
 | `chat ... --prompt "你好" --max-tokens 128` | 生成一次回复后退出 |
 | `chat ... --device cpu` / `--device cuda` / `--device gpu` | 选择推理设备（`gpu`：CUDA，否则为 Vulkan 等其他 GPU） |
+| `chat ... --device cuda --tensor-split W0,W1` | 覆盖多 GPU 自动分配比例（高级） |
+| `chat ... --device cuda --split-mode none --main-gpu 1` | 固定使用一块 GPU |
 | `chat ... --threads 4 --context 8192` | 设置 CPU 线程数和上下文长度上限 |
 | `chat ... --exact-tokens 8192` | 不超过此长度的输入不压缩、完整读取；更长的输入也保留这么多原文 token（默认 GPU 为 8192，CPU 为 1024，`0` 为关闭） |
 | `chat ... --selector Qwen3-Embedding-0.6B-Q8_0.gguf` | 在长输入中，用小型嵌入模型代替默认的词向量，选出与问题意思相近的行并保留（可选，适用于 GPU） |

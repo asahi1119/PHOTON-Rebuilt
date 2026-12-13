@@ -167,20 +167,160 @@ private:
 
 using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
 
+struct ModelLayout {
+    int physical_layers = 0;
+    int logical_layers = 0;
+    std::vector<size_t> layer_bytes;
+    size_t output_bytes = 0;
+};
+
+static size_t tensor_bytes(const gguf_context * header, int64_t index) {
+    const auto * shape = gguf_get_tensor_ne(header, index);
+    return ggml_row_size(gguf_get_tensor_type(header, index), shape[0]) *
+        static_cast<size_t>(shape[1]) * static_cast<size_t>(shape[2]) * static_cast<size_t>(shape[3]);
+}
+
+// Read the tensor sizes needed to place physical layers on the visible GPUs.
+static ModelLayout model_layout(const fs::path & path) {
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
+        gguf_init_from_file(path.c_str(), {true, nullptr}), gguf_free);
+    require(bool(header), "could not read GGUF metadata");
+    const auto architecture_key = gguf_find_key(header.get(), "general.architecture");
+    require(architecture_key >= 0 && gguf_get_kv_type(header.get(), architecture_key) == GGUF_TYPE_STRING,
+            "missing GGUF architecture");
+    const std::string architecture = gguf_get_val_str(header.get(), architecture_key);
+    require(architecture == "inkling2_loop",
+            "this runtime expects the Unlock GGUF in inkling2_loop layout");
+    const auto count_key = gguf_find_key(header.get(), (architecture + ".block_count").c_str());
+    require(count_key >= 0 && gguf_get_kv_type(header.get(), count_key) == GGUF_TYPE_UINT32,
+            "missing GGUF block count");
+    const int physical = static_cast<int>(gguf_get_val_u32(header.get(), count_key));
+    require(physical > 0 && physical <= 4096, "invalid GGUF block count");
+    ModelLayout layout;
+    layout.physical_layers = physical;
+    // The loop architecture repeats a core of physical blocks as extra cache slots.
+    uint32_t passes = 0, begin = 0, end = 0;
+    const auto loop_value = [&](const char * suffix, uint32_t & value) {
+        const auto key = gguf_find_key(header.get(), (architecture + suffix).c_str());
+        if (key < 0) return false;
+        require(gguf_get_kv_type(header.get(), key) == GGUF_TYPE_UINT32,
+                "invalid GGUF loop metadata");
+        value = gguf_get_val_u32(header.get(), key);
+        return true;
+    };
+    require(loop_value(".loop.count", passes) && loop_value(".loop.start", begin) &&
+                loop_value(".loop.end", end) && passes >= 1 && begin < end &&
+                end <= static_cast<uint32_t>(physical),
+            "invalid GGUF loop metadata");
+    layout.logical_layers = physical + static_cast<int>((passes - 1) * (end - begin));
+    layout.layer_bytes.assign(physical, 0);
+    for (int64_t index = 0; index < gguf_get_n_tensors(header.get()); ++index) {
+        const char * name = gguf_get_tensor_name(header.get(), index);
+        if (name == nullptr) continue;
+        const size_t bytes = tensor_bytes(header.get(), index);
+        if (std::strncmp(name, "blk.", 4) == 0) {
+            char * stop = nullptr;
+            const long layer = std::strtol(name + 4, &stop, 10);
+            if (stop != name + 4 && *stop == '.' && layer >= 0 && layer < physical) {
+                layout.layer_bytes[static_cast<size_t>(layer)] += bytes;
+            }
+        } else if (std::strncmp(name, "token_embd", 10) != 0 &&
+                   std::strncmp(name, "per_layer_token_embd", 20) != 0) {
+            // llama.cpp keeps the input embedding on the CPU and the output on the last GPU.
+            layout.output_bytes += bytes;
+        }
+    }
+    return layout;
+}
+
+// llama.cpp splits logical layers, but loop architectures expand a few physical
+// blocks into many logical cache slots. A plain free-memory split would put
+// every weight tensor on the first GPU, so pick a physical layer boundary that
+// fits the visible GPU memory instead.
+static std::vector<float> automatic_tensor_split(const ModelLayout & layout,
+                                                 const std::vector<ggml_backend_dev_t> & devices) {
+    const size_t count = devices.size();
+    const int layers = layout.physical_layers;
+    if (count < 2) return {};
+    constexpr double reserve = 512.0 * 1024 * 1024;
+    std::vector<double> usable(count);
+    for (size_t i = 0; i < count; ++i) {
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(devices[i], &props);
+        usable[i] = std::max(static_cast<double>(props.memory_free) - reserve, 1.0);
+    }
+    std::vector<double> prefix(layers + 1, 0.0);
+    for (int i = 0; i < layers; ++i) {
+        prefix[i + 1] = prefix[i] + static_cast<double>(layout.layer_bytes[i]);
+    }
+    const auto group_bytes = [&](size_t device, int begin, int end) {
+        return prefix[end] - prefix[begin] +
+            (device + 1 == count ? static_cast<double>(layout.output_bytes) : 0.0);
+    };
+    const double unset = std::numeric_limits<double>::lowest();
+    std::vector<std::vector<double>> best(count + 1, std::vector<double>(layers + 1, unset));
+    std::vector<std::vector<int>> cut(count + 1, std::vector<int>(layers + 1, -1));
+    best[0][0] = std::numeric_limits<double>::max();
+    for (size_t device = 1; device <= count; ++device) {
+        for (int end = 0; end <= layers; ++end) {
+            for (int begin = 0; begin <= end; ++begin) {
+                if (best[device - 1][begin] == unset) continue;
+                const double score = std::min(best[device - 1][begin],
+                    usable[device - 1] - group_bytes(device - 1, begin, end));
+                if (score > best[device][end]) {
+                    best[device][end] = score;
+                    cut[device][end] = begin;
+                }
+            }
+        }
+    }
+    std::vector<int> ends(count, 0);
+    int end = layers;
+    for (size_t device = count; device > 0; --device) {
+        ends[device - 1] = end;
+        end = cut[device][end];
+    }
+    require(end == 0, "could not split the model across the visible GPUs");
+    const double active = layout.logical_layers + 1.0;
+    std::vector<float> weights(count, 0.0f);
+    double previous = 0.0;
+    for (size_t device = 0; device + 1 < count; ++device) {
+        const double boundary = ends[device] / active;
+        weights[device] = static_cast<float>(boundary - previous);
+        previous = boundary;
+    }
+    weights[count - 1] = static_cast<float>(1.0 - previous);
+    return weights;
+}
+
 static Model load_model(const fs::path & path, bool cuda, int gpu_layers = -1) {
     auto params = llama_model_default_params();
-    ggml_backend_dev_t devices[] = {nullptr, nullptr};
+    std::vector<ggml_backend_dev_t> devices;
+    std::vector<float> tensor_split;
     if (cuda) {
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             const auto device = ggml_backend_dev_get(i);
             if (std::string(ggml_backend_dev_name(device)).rfind("CUDA", 0) == 0) {
-                devices[0] = device;
-                break;
+                devices.push_back(device);
             }
         }
-        require(devices[0] && llama_supports_gpu_offload(), "PHOTON requires a visible CUDA GPU");
+        require(!devices.empty() && llama_supports_gpu_offload(), "PHOTON requires a visible CUDA GPU");
+        if (gpu_layers == -1 && devices.size() >= 2) {
+            const ModelLayout layout = model_layout(path);
+            // Standard layer stacks use llama.cpp's own free-memory split.
+            if (layout.logical_layers != layout.physical_layers) {
+                const std::vector<float> weights = automatic_tensor_split(layout, devices);
+                if (!weights.empty()) {
+                    tensor_split.assign(llama_max_devices(), 0.0f);
+                    std::copy(weights.begin(), weights.end(), tensor_split.begin());
+                    params.tensor_split = tensor_split.data();
+                }
+            }
+        }
     }
-    params.devices = devices;
+    // An explicit empty device list keeps CPU mode from auto-selecting GPUs.
+    devices.push_back(nullptr);
+    params.devices = devices.data();
     params.n_gpu_layers = cuda ? gpu_layers : 0;
     params.load_mode = LLAMA_LOAD_MODE_MMAP;
     params.use_extra_bufts = false;

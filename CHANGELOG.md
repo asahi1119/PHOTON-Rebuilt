@@ -1,8 +1,48 @@
 # Changelog / 更新履歴 / 更新日志
 
+## Unreleased / 未リリース / 尚未发布
+
+## α1.4 — 2026-12-11
+
+- 通常CLIに試験用の `chat --header-first` を追加。既定動作と原文検索は維持し、条件を満たすチャットのユーザーロールヘッダを学習済み潜在行の前に置きます。 / Add experimental `chat --header-first`. Preserve the default behavior and built-in reader. For eligible chat prompts, prefill the user role header before the learned prefix. / 新增试验选项 `chat --header-first`。保留默认行为及内置检索，在符合条件时将用户角色标头放在已训练的潜在前缀之前。
+- タスクヘッダと原文復元範囲を固定した研究ワーカーの1問再現を追加。 / Include a one-case replay of the research worker with frozen task and readback ranges. / 提供冻结任务标头及原文恢复范围的研究 worker 单题复现。
+
+## α1.3 — 2026-12-10
+
+- [PR #30](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/30) 見出し末尾の only を考慮し、復元トークン数・バイト数を増やさず除外を反映。 / Honor terminal «only» in selected headings without increasing recall tokens or bytes. / 处理标题末尾的 only，并保持恢复的 token 数和字节数不增加。
+- [PR #31](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/31) 句読点と末尾改行が同一トークンのときも、上限内の指示を保持。 / Preserve bounded instructions when punctuation and the final newline share a token. / 标点与末尾换行合为同一 token 时，在原预算内保留指令。
+- [PR #32](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/32) 圧縮境界をまたぐ記録だけを連結し、除外判定を維持。 / Bridge only archived records that cross the cutoff, retaining record exclusions. / 仅桥接跨越截断边界的记录，并保留排除判断。
+- [PR #33](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/33) 構造化された参照IDの識別子境界を確認し、部分一致による誤認を防止。 / Match structured reference IDs at full identifier boundaries. / 在完整标识符边界匹配结构化引用 ID，避免子串误匹配。
+
+- [PR #27](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/27) HierGenの厳格なC++17ビルド互換性を修正。推論アルゴリズムは変更なし。 / Fixed strict C++17 build compatibility in HierGen. The inference algorithm is unchanged. / 修复 HierGen 在严格 C++17 模式下的构建兼容性，推理算法不变。
+
+## α1.2.2 — 2026-12-09
+
+- [PR #26](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/26) PHOTON-Adapterの実験とHPCの模擬実行・ドライランを追加。既存の `.photon` 変換・校正・推論は変更なし。実SlurmはCLIでは無効。長文読解の改善とAdapterのInkling対応は未確認。 / Added separate PHOTON-Adapter experiments and HPC mock/dry-run tooling. Existing `.photon` conversion, calibration, and inference are unchanged. Live Slurm is disabled in the CLI; long-context gains and Inkling adapter support are unverified. / 新增独立的 PHOTON-Adapter 实验及 HPC 模拟和试运行工具。现有 `.photon` 转换、校准和推理不变。CLI 禁用实际 Slurm 提交；尚未验证长文本阅读改进及 Adapter 对 Inkling 的支持。
+
+- [PR #25](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/25) オプションのPyTorch MTP校正で、次トークンの学習サンプルを一括生成し、Pythonループを削減。推論処理は変更なし。Inklingでの校正全体とGPUでの効果は未検証。 / Vectorized next-token sample packing for optional PyTorch MTP calibration. Inference is unchanged. End-to-end Inkling calibration and GPU performance remain unverified. / 对可选 PyTorch MTP 校准的后续 token 训练样本打包进行向量化。推理流程不变；尚未验证 Inkling 端到端校准及 GPU 性能。
+
+- [PR #23](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/23) Linux ARM64のNVIDIA GB10（DGX Spark相当）向けに `121a-real` のビルド指定を追記。投稿者が公開Inklingサンプルの起動と短文生成を確認。長文・速度・精度は未検証。 / Documented the `121a-real` build setting for NVIDIA GB10 (DGX Spark class) on Linux ARM64. The contributor verified startup and short generation with the public Inkling sample; long-context behavior, speed, and accuracy were not tested. / 补充了 Linux ARM64 上 NVIDIA GB10（DGX Spark 同级）的 `121a-real` 构建选项。贡献者验证了公开 Inkling 示例的启动及短文本生成；尚未验证长上下文、速度或准确率。
+
+## α1.2.1 — 2026-12-08
+
+- [PR #22](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/22) オプションのPyTorch MTP校正で、語彙全体への投影前に有効な位置だけを選び、一時メモリを削減。合成CPUテストでピークRAMが約14%減り、同一のQwen2.5-0.5Bから変換した .photon は前後で完全一致。実モデル変換全体のRAMとCUDAのVRAM削減率は未検証。 / Reduced temporary memory in optional PyTorch MTP calibration by selecting valid positions before vocabulary projection. Synthetic CPU tests used about 14% less peak RAM, and Qwen2.5-0.5B produced byte-identical .photon files. End-to-end conversion RAM and CUDA VRAM savings are unverified. / 在可选的 PyTorch MTP 校准中，于词表投影前筛选有效位置以减少临时内存。合成 CPU 测试的峰值内存降低约 14%，Qwen2.5-0.5B 转换前后方案生成的 .photon 文件逐字节一致。尚未验证实际模型端到端转换内存及 CUDA 显存降幅。
+
 ## α1.2 — 2026-12-08
 
+- **日本語:** Gemma 4のユーザー区切りを認識し、圧縮後に質問と指示を復元できるよう修正。GGUFのチャットテンプレートからユーザー本文の範囲を確実に特定できる場合だけ、その情報を推論エンジンに渡します。曖昧な場合は従来の処理に戻り、Inklingの処理経路は変えていません。CPUでの数値抽出はGemma 4 E2B・E4Bともに0/3→3/3。長文読解全般への効果は未検証です。
+- **English:** Recognize Gemma 4 user-turn delimiters and restore questions and instructions after compression. Pass the user content span to the inference engine only when it can be identified reliably from the GGUF chat template. Otherwise, keep the previous behavior; the Inkling path is unchanged. In a CPU numeric-extraction check, Gemma 4 E2B and E4B each improved from 0/3 to 3/3. General long-context reading remains unverified.
+- **简体中文:** 识别 Gemma 4 的用户轮次边界，在压缩后恢复问题与指令。仅在能从 GGUF 聊天模板可靠确定用户正文范围时将其传给推理引擎，否则沿用原有处理；Inkling 路径不变。CPU 数值提取测试中，Gemma 4 E2B 和 E4B 均从 0/3 提升至 3/3。尚未验证通用长文本阅读效果。
+
+- [PR #18](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/18) 非Inklingモデルの圧縮後の読解を改善。未学習の潜在情報を渡さず、検索結果と質問・指示を復元する処理を修正。投稿者がQwen2.5-1.5Bで確認。 / Improved compressed-prompt reading on non-Inkling models by skipping untrained latent prefixes and restoring evidence and instructions. Verified by the contributor on Qwen2.5-1.5B. / 改进非 Inkling 模型压缩后的阅读，跳过未训练的潜在前缀，并恢复证据与指令。贡献者已在 Qwen2.5-1.5B 上验证。
+- [PR #19](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/19) M-RoPEの直接埋め込みに渡すテキスト位置を修正し、互換性の回帰テストを追加。 / Fixed text positions for direct M-RoPE embeddings and added a compatibility regression test. / 修正 M-RoPE 直接嵌入的文本位置，并添加兼容性回归测试。
+
 - [PR #17](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/17) Windows向けCUDAビルドを追加。投稿者がWindows 11 ARM64（RTX Spark）で確認。Windows x64は未検証。 / Added Windows CUDA builds. Tested by the contributor on Windows 11 ARM64 (RTX Spark); Windows x64 is unverified. / 新增 Windows CUDA 构建。贡献者已在 Windows 11 ARM64（RTX Spark）上验证；Windows x64 尚未验证。
+
+- [PR #11](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/11) CUDAの複数GPUへの層配置とデバイス一覧を追加。 / Added CUDA multi-GPU layer placement and device listing. / 新增 CUDA 多 GPU 分层分配和设备列表。
+  - Linuxでは公開Inklingで、CPUのみ、RTX 5090単独、RTX 5090＋RTX 3060の3構成で短い応答を確認。2枚構成では両方にモデルが配置された。長文・速度・Windowsでの複数GPUは未検証。
+  - The public Inkling model produced a short response on Linux with CPU only, an RTX 5090, and an RTX 5090 plus RTX 3060. Both GPUs held model weights in the dual-GPU test. Long-context behavior, speed, and Windows multi-GPU remain unverified.
+  - 在 Linux 上使用公开的 Inkling 模型，在纯 CPU、单 RTX 5090 和 RTX 5090＋RTX 3060 三种配置中验证了简短回复。双卡测试中两张显卡均加载了模型权重。尚未验证长上下文、速度或 Windows 多 GPU。
 
 ## α1.1.1 — 2026-12-07
 

@@ -5,17 +5,25 @@ Dr. Yuma Ichikawa of Fujitsu's Artificial Intelligence Research Institute grante
 PHOTON Rebuilt was independently implemented using the published PHOTON paper as a reference.  
 This is an unofficial implementation, not an official Fujitsu project.
 
-[日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Credits](CREDITS.md)
+[日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Credits](CREDITS.md) · [PHOTON-Adapter](PHOTON-ADAPTER.md)
 
 PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for local inference with PHOTON HierGen. **Shino Engine** is the runtime that runs these bundles. A bundle contains the original model weights, hierarchy weights, and runtime configuration. The original weights are stored byte for byte.
 
-## α1.2 (experimental)
+## α1.4 (experimental prerelease)
 
-New in α1.2: Windows CUDA builds (verified by the contributor on Windows 11 ARM64; Windows x64 is not yet verified). See the [Windows setup](#windows-arm64-vulkan-and-cuda-setup) and [changelog](CHANGELOG.md).
+[α1.4 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4-alpha) · [Changelog](CHANGELOG.md)
 
-New in α1.1.1: Apple Silicon CPU builds, Windows ARM64 and Vulkan support, and calibration and diagnostic updates. See the [changelog](CHANGELOG.md).
+Opt in to placing the archived user role header before the learned HierGen prefix with:
 
-New in α1.1: Linux CUDA inference for the public Inkling `.photon` sample. See the [CUDA setup guide](CUDA.md).
+```bash
+python photon.py chat model.photon --header-first
+```
+
+The flag requires an updated worker and a bundle with a learned converter. The built-in reader and default behavior are unchanged. The tested Inkling path adds two template role markers. Short uncompressed prompts and turns with a retained tool declaration or active turn prefix use the existing path.
+
+On 60 previously evaluated LongBench v2 development questions, the public CLI went from 15 correct answers with α1.3 to 19 with α1.4 and `--header-first` (+6.67 percentage points, paired 95% CI −1.67 to +16.67). A general accuracy gain remains unverified. The optional [frozen research replay](research/header-first-replay/) uses a separate worker with a full task header and explicit original-text ranges.
+
+For previous releases, see the [changelog](CHANGELOG.md).
 
 This is an experimental version. You may encounter bugs.
 
@@ -55,6 +63,22 @@ The Linux CPU recipe uses publicly available llama.cpp sources. The [specialized
 ## Linux setup (CUDA)
 
 For the public Inkling sample, build the backend from public sources with the [Linux CUDA setup guide](CUDA.md).
+
+## Multiple GPUs
+
+With `--device cuda`, Shino Engine uses every CUDA GPU that the native backend can see and splits the model across them by layer. The default split is weighted by free memory, so mixed-capacity systems work without extra flags. Models whose loop layers expand the logical layer count are split over their physical blocks, so the weights still reach every GPU. Set `CUDA_VISIBLE_DEVICES` before launch to restrict the visible GPUs.
+
+~~~sh
+./shino-engine devices
+./shino-engine chat model.photon --device cuda
+./shino-engine chat model.photon --device cuda --split-mode none --main-gpu 1
+~~~
+
+- `devices` lists the inference backends and GPUs detected by the native worker.
+- `--gpu-layers N` offloads only N layers to the GPUs. The default is all layers.
+- `--split-mode layer|none` selects the multi-GPU strategy. `layer` is the safe default; `none` keeps the whole model on one GPU.
+- `--main-gpu N` selects the GPU used by `--split-mode none`.
+- `--tensor-split W0,W1` overrides the automatic weighting (advanced). Values follow llama.cpp's logical layer count, which loop models expand, so the automatic split is usually better.
 
 ## macOS setup (Apple Silicon CPU)
 
@@ -282,8 +306,11 @@ On first launch, the engine verifies the weights and extracts them to `.photon/b
 | `--output model.photon` | Name the converted file |
 | `--output-dir ./models` | Set the conversion output directory |
 | `--sidecar hierarchy.gguf` | Choose hierarchy weights for conversion |
+| `./shino-engine devices` | List the detected inference devices and GPUs |
 | `chat ... --prompt "Hello" --max-tokens 128` | Generate one reply and exit |
 | `chat ... --device cpu` / `--device cuda` / `--device gpu` | Select the inference device (`gpu`: CUDA, else another GPU such as Vulkan) |
+| `chat ... --device cuda --tensor-split W0,W1` | Override the automatic multi-GPU weights (advanced) |
+| `chat ... --device cuda --split-mode none --main-gpu 1` | Pin the model to one GPU |
 | `chat ... --threads 4 --context 8192` | Set CPU threads and the context limit |
 | `chat ... --exact-tokens 8192` | Read prompts up to this length in full, and keep this many of a longer prompt's own tokens (default 8192 on a GPU, 1024 on the CPU; `0` turns it off) |
 | `chat ... --selector Qwen3-Embedding-0.6B-Q8_0.gguf` | In a long prompt, rank the lines closest in meaning to the question with a small embedding model instead of the default word vectors (optional, for a GPU) |

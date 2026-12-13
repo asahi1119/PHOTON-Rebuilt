@@ -2,8 +2,12 @@
 .venv/
 .photon/
 *.photon
+configs/hpc.local.json
+configs/hpc.local.yaml
 *.gguf
 .build/
 /runtime/build/
 __pycache__/
 photon-worker
+
+.tools/

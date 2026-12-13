@@ -4,6 +4,7 @@ import codecs
 from datetime import datetime
 import json
 from pathlib import Path
+from uuid import uuid4
 import re
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from jinja2 import TemplateError
 
 from bundle import resolve
 from converter import DEFAULT_WORKER
+from gpu import add_arguments, arguments as gpu_arguments, require_gpu
 
 
 def chat_template(source):
@@ -46,19 +48,63 @@ def chat_template(source):
         if architecture=="inkling2_loop" and text.endswith("<|end_message|>"):
             text+="<|message_model|><|content_text|>"
         return text
+    render.preserve_inkling = architecture == "inkling2_loop"
     return render
 
 
-def chat(worker,config,context,device,threads,max_tokens,prompt,render):
-    command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device]
+def render_request(render, history, *, header_first=False):
+    if render is None:
+        return {"messages": history}
+    text = render(history)
+    request = {"prompt": text}
+    inkling = getattr(render, "preserve_inkling", False)
+    if inkling and not header_first:
+        return request
+    # Use the GGUF's actual rendering, not an architecture-name whitelist.
+    # Do not send a modified prompt, and fall back if the template changes it.
+    last = next((i for i in range(len(history)-1, -1, -1)
+                 if history[i]["role"] == "user"), None)
+    if last is None:
+        return request
+    content = history[last]["content"].strip()
+    if not content:
+        return request
+    nonce = uuid4().hex
+    start, end = f"PHOTON{nonce}START", f"PHOTON{nonce}END"
+    body = history[last]["content"]
+    left, right = len(body)-len(body.lstrip()), len(body.rstrip())
+    probe_history = list(history)
+    probe_history[last] = {**history[last], "content":
+        body[:left] + start + body[left:right] + end + body[right:]}
+    try:
+        probe = render(probe_history)
+    except (TemplateError, ValueError, TypeError):
+        return request
+    if probe.count(start) != 1 or probe.count(end) != 1:
+        return request
+    before, marked = probe.split(start)
+    middle, after = marked.split(end) if end in marked else ("", "")
+    if not middle or before + middle + after != text:
+        return request
+    bounds_key = "header_user_bytes" if inkling else "rendered_user_bytes"
+    request[bounds_key] = [len(before.encode("utf-8")),
+                                      len((before + middle).encode("utf-8"))]
+    return request
+
+
+def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False):
+    command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
     with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                            encoding="utf-8",bufsize=1) as proc:
         try:
             proc.stdin.write(json.dumps(config,ensure_ascii=False)+"\n")
             proc.stdin.flush()
             first=proc.stdout.readline()
-            if not first or not json.loads(first).get("ready"):
+            ready = json.loads(first) if first else {}
+            if not ready.get("ready"):
                 raise RuntimeError("Shino Engine worker failed during startup")
+            if header_first and not ready.get("header_first"):
+                raise RuntimeError("--header-first requires an α1.4-compatible worker and a bundle with a learned converter")
             history=[]
             while True:
                 if prompt is None:
@@ -74,9 +120,11 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render):
                 else:
                     text=prompt
                 history.append({"role":"user","content":text})
-                document={"prompt":render(history)} if render else {"messages":history}
+                document=render_request(render, history, header_first=header_first)
                 request={**document,"budget":max_tokens,"stream":True,
                          "temperature":0,"top_p":1,"seed":42}
+                if header_first:
+                    request["header_first"] = True
                 proc.stdin.write(json.dumps(request,ensure_ascii=False)+"\n")
                 proc.stdin.flush()
                 decoder=codecs.getincrementaldecoder("utf-8")("replace")
@@ -116,6 +164,7 @@ def chat_command(argv):
     parser.add_argument("bundle",type=Path)
     parser.add_argument("--worker",type=Path,default=DEFAULT_WORKER)
     parser.add_argument("--device",choices=("cpu","cuda","gpu"),default="cpu")
+    add_arguments(parser)
     parser.add_argument("--threads",type=int,default=4)
     parser.add_argument("--max-tokens",type=int,default=256)
     parser.add_argument("--context",type=int,default=65536)
@@ -135,11 +184,14 @@ def chat_command(argv):
     parser.add_argument("--search-check",action="store_true",
                         help="with --search: show the lines that contain the first answer, then answer again")
     parser.add_argument("--prompt")
+    parser.add_argument("--header-first", action="store_true",
+                        help="Prefill eligible chat role tokens before the learned HierGen prefix")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     args=parser.parse_args(argv)
     # A pipe on Windows uses the ANSI code page, which cannot print U+FFFD
     # from an incomplete UTF-8 piece. Replace such characters instead of exiting.
     sys.stdout.reconfigure(errors="replace")
+    require_gpu(parser,args)
     config=resolve(args.bundle,args.bundle_cache)
     exact=args.exact_tokens if args.exact_tokens is not None else (1024 if args.device=="cpu" else 8192)
     if exact and not 256<=exact<=1<<20:
@@ -166,18 +218,35 @@ def chat_command(argv):
             config["hierarchy"]["search_guess"]=args.search_guess
             config["hierarchy"]["search_check"]=args.search_check
     render=chat_template(Path(config["source"]["path"]))
-    chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render)
+    chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
+         gpu_arguments(args), header_first=args.header_first)
     return 0
 
 
+def devices_command(argv):
+    parser=argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} devices",
+                                   description="List the inference devices visible to Shino Engine.")
+    parser.add_argument("--worker",type=Path,default=DEFAULT_WORKER)
+    args=parser.parse_args(argv)
+    return subprocess.run([str(args.worker.resolve()),"devices"],check=False).returncode
+
+
 def main():
+    if sys.argv[1:2]==["devices"]:
+        try:
+            return devices_command(sys.argv[2:])
+        except (OSError,ValueError,TypeError,RuntimeError,KeyboardInterrupt) as error:
+            print(f"shino-engine: {error}",file=sys.stderr)
+            return 1
     if sys.argv[1:2]==["chat"]:
         try:
             return chat_command(sys.argv[2:])
         except (OSError,ValueError,TypeError,KeyError,RuntimeError,EOFError,TemplateError,KeyboardInterrupt) as error:
             print(f"shino-engine: {error}",file=sys.stderr)
             return 1
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=argparse.ArgumentParser(description=__doc__,
+        epilog="Subcommands: 'chat MODEL [--device cpu|cuda|gpu]' to run a model, "
+               "'devices' to list inference devices")
     parser.add_argument("gguf",nargs="?",type=Path)
     parser.add_argument("--worker",type=Path,default=DEFAULT_WORKER)
     parser.add_argument("--output-dir",type=Path,default=Path(".photon"))

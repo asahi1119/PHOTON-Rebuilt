@@ -169,37 +169,38 @@ def collect_mtp_samples(model,hierarchy,rows,tail,device):
                 local_ids=ids[archived:position+count]
                 local_emb=embeddings[archived:position+count].float()
                 span=len(local_ids)
-                for t in range(span-1):
-                    th=torch.zeros((k,hierarchy.width),device=device,dtype=torch.float32)
-                    tid=torch.full((k,),-100,device=device,dtype=torch.long)
-                    mask=torch.zeros(k,device=device,dtype=torch.bool)
-                    avail=min(k,span-1-t)
-                    th[:avail]=local_hidden[t+1:t+1+avail]
-                    tid[:avail]=local_ids[t+1:t+1+avail]
-                    mask[:avail]=True
-                    h_list.append(local_hidden[t])
-                    e_list.append(local_emb[t])
-                    th_list.append(th)
-                    tid_list.append(tid)
-                    mask_list.append(mask)
+                if span>1:
+                    # Vectorized packing of the (span-1) next-token windows.
+                    # Identical to the previous per-token loop, but issued as
+                    # batched index/mask ops instead of N Python iterations.
+                    count_idx=torch.arange(span-1,device=device)[:,None]+1+torch.arange(k,device=device)[None,:]
+                    valid=count_idx<span
+                    clipped=count_idx.clamp_max(span-1)
+                    th_window=local_hidden[clipped].masked_fill(~valid.unsqueeze(-1),0)
+                    tid_window=local_ids[clipped].masked_fill(~valid,-100)
+                    h_list.append(local_hidden[:-1])
+                    e_list.append(local_emb[:-1])
+                    th_list.append(th_window)
+                    tid_list.append(tid_window)
+                    mask_list.append(valid)
                 position+=count
                 if position<len(ids):
                     archived+=chunk
                     current=embeddings[archived:position]
     if not h_list:
         raise ValueError("calibration rows contain too few in-chunk tokens for MTP training")
-    return (torch.stack(h_list),torch.stack(e_list),torch.stack(th_list),
-            torch.stack(tid_list),torch.stack(mask_list))
+    return (torch.cat(h_list),torch.cat(e_list),torch.cat(th_list),
+            torch.cat(tid_list),torch.cat(mask_list))
 
 
 def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask):
     draft_h=hierarchy.predict_mtp(h,e)
-    draft_logits=project_output_logits(model,draft_h)
-    with torch.no_grad():
-        teacher_logits=project_output_logits(model,target_h)
+    # The output head acts independently on each row. Select valid states
+    # before projection to avoid materializing vocabulary-sized padded rows.
     valid=mask.reshape(-1)
-    d_flat=draft_logits.reshape(-1,draft_logits.shape[-1])[valid]
-    t_flat=teacher_logits.reshape(-1,teacher_logits.shape[-1])[valid]
+    d_flat=project_output_logits(model,draft_h.reshape(-1,draft_h.shape[-1])[valid])
+    with torch.no_grad():
+        t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
     y_flat=target_ids.reshape(-1)[valid]
     kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
                 log_target=True,reduction="batchmean")

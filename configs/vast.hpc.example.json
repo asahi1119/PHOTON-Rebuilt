@@ -1,0 +1,37 @@
+{
+  "backend": "slurm_ssh",
+  "goal": "minimize residual of 2D Poisson / toy FEM wrapper on Vast node",
+  "max_agent_steps": 5,
+  "history_path": ".photon/vast_hpc_history.jsonl",
+  "param_low": 0.5,
+  "param_high": 2.5,
+  "seed": 0,
+  "guardrails": {
+    "max_jobs": 8,
+    "max_concurrent_jobs": 1,
+    "max_node_hours": 2.0,
+    "max_walltime_minutes": 20,
+    "max_consecutive_failures": 2,
+    "dry_run": true,
+    "allowed_templates": ["toy_ode", "generic_sbatch"]
+  },
+  "ssh": {
+    "host": "YOUR_VAST_SSH_HOST",
+    "user": "root",
+    "port": 22,
+    "identity_file": "~/.ssh/id_ed25519_vast",
+    "remote_workdir": "/workspace/hpc_agent_jobs",
+    "module_load": "",
+    "partition": "",
+    "account": "",
+    "extra_sbatch": []
+  },
+  "theme_ladder": [
+    "toy_ode",
+    "2d_poisson_fem",
+    "2d_cavity_flow_low_re",
+    "contact_impact_fem",
+    "limited_area_weather"
+  ],
+  "notes": "Prefer a separate Vast rental from PHOTON training. If the machine has no Slurm, keep dry_run first and replace generic_sbatch body with a direct solver command; slurm_ssh still renders scripts for audit."
+}

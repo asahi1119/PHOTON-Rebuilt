@@ -89,14 +89,16 @@ def train(args, source, source_sha, output):
                 before = score(baseline, validation)
                 if not math.isfinite(before):
                     raise ValueError("non-finite held-out calibration metric")
-                probe_gains = (0.2, 1.0) if args.steps == 1 else (0.05, 0.2, 0.5, 1.0)
+                zero_point = (0.0, 0.0, 1.0)
+                zero_val = score(zero_point, validation)
+                probe_gains = (0.0, 0.2, 1.0) if args.steps == 1 else (0.0, 0.05, 0.2, 0.5, 1.0)
                 best_train = math.inf
                 for gain in probe_gains:
                     candidate = (0.0, gain, 1.0)
                     loss = score(candidate, training)
                     if loss < best_train:
                         point, best_train = candidate, loss
-                bounds = ((-4.0, 4.0), (0.01, 2.0), (0.25, 1.0))
+                bounds = ((-4.0, 4.0), (0.0, 2.0), (0.25, 1.0))
                 deltas = [0.7, max(0.04, 0.5 * point[1]), 0.25]
                 for step in range(args.steps - 1):
                     axis = step % 3
@@ -118,10 +120,14 @@ def train(args, source, source_sha, output):
                         deltas[axis] *= 0.5
                 if point == baseline:
                     after = before
+                elif point == zero_point:
+                    after = zero_val
                 else:
                     after = score(point, validation)
-                    if not math.isfinite(after) or after > before:
-                        point, after = baseline, before
+                if math.isfinite(zero_val) and (not math.isfinite(after) or zero_val < after):
+                    point, after = zero_point, zero_val
+                if not math.isfinite(after) or after > before:
+                    point, after = baseline, before
             finally:
                 engine.stdin.close()
                 try:

@@ -1,10 +1,12 @@
-# PHOTON Rebuilt Noncommercial No-Fee License 1.2
+# PHOTON Rebuilt Noncommercial No-Fee License 1.3
 
-Copyright (c) 2026 kiyo2010
+Copyright (c) 2026 Kiyoyuki Shingu (kiyo2010)
+
+Individual contributors retain copyright in their respective contributions.
 
 ## 1. Scope
 
-The covered material comprises the independently developed PHOTON reconstruction in this repository, including its converter, HierGen runtime, .photon format implementation, source code, and technical documentation, solely to the extent that the copyright holder has the authority to license such material.
+The covered material comprises the independently developed PHOTON reconstruction in this repository, including its converter, HierGen runtime, .photon format implementation, source code, and technical documentation, solely to the extent that the respective copyright holders have the authority to license such material.
 
 This project is an independent reconstruction inspired by the published PHOTON research. It is not an official implementation of PHOTON and is not affiliated with, sponsored by, or endorsed by Fujitsu Limited or the authors of the original PHOTON research.
 
@@ -39,13 +41,33 @@ Commercial use requires separate prior written permission from the relevant copy
 
 ## 5. Redistribution and Modifications
 
-Any redistribution of the covered material or a derivative version must retain this copyright notice and the full text of this license.
+Any redistribution of the covered material or a derivative version must retain all applicable copyright notices and the full text of this license.
 
 Modified versions must clearly identify themselves as modified versions.
 
 No additional terms may be imposed that remove or weaken the noncommercial and no-fee restrictions applicable to the covered material.
 
-## 6. Third-Party Materials and Model Weights
+## 6. Contributions and Copyright Ownership
+
+For the purposes of this license, a "Contribution" means any original work of authorship, including source code, modifications, additions, bug fixes, documentation, and other copyrightable material, intentionally submitted for inclusion in this project by its copyright holder or by a person authorized to submit it on behalf of the copyright holder.
+
+A "Contributor" means any individual or legal entity whose Contribution has been accepted and incorporated into this project.
+
+Unless explicitly stated otherwise and separately agreed upon, any Contribution intentionally submitted for inclusion in this project shall be subject to the terms and conditions of this license, without additional terms or conditions.
+
+Each Contributor retains copyright ownership of their respective Contributions to the extent that they own such rights. The submission, acceptance, or incorporation of a Contribution does not constitute a transfer or assignment of copyright to the project maintainer or any other Contributor.
+
+By submitting a Contribution under this license, the Contributor grants the project maintainer and all recipients of the covered material a worldwide, royalty-free, non-exclusive copyright license to use, copy, modify, and redistribute that Contribution in accordance with the terms and conditions of this license.
+
+By submitting a Contribution, the Contributor represents that they have the necessary rights and authority to submit and license the Contribution under these terms.
+
+Nothing in this section supersedes or modifies the terms of any separate written agreement between a Contributor and the project maintainer.
+
+No Contributor is required to transfer copyright ownership as a condition of participation in this project.
+
+This section does not authorize the project maintainer or any other person to relicense a Contribution under terms exceeding the permissions granted by its copyright holder without obtaining any additional permission required.
+
+## 7. Third-Party Materials and Model Weights
 
 The original PHOTON research, llama.cpp, model weights, tokenizers, external dependencies, and other third-party materials are outside the scope of this license and remain subject to their respective licenses and applicable intellectual property rights.
 
@@ -55,22 +77,24 @@ Conversion of model weights into the .photon format does not, by itself, change 
 
 The use of the covered converter and runtime remains subject to this license.
 
-## 7. Intellectual Property Rights
+## 8. Intellectual Property Rights
 
-All rights not expressly granted under this license are reserved.
+All rights not expressly granted under this license are reserved by their respective rights holders.
 
 This license does not grant any express or implied patent or trademark rights, nor does it grant any rights in intellectual property belonging to Fujitsu Limited, the authors of the original PHOTON research, or other third parties.
 
 Users are responsible for obtaining any additional permissions required for their intended use.
 
-## 8. Termination
+## 9. Termination
 
 The permissions granted under this license terminate automatically for any licensee who violates its terms.
 
 Termination does not affect the rights of other licensees who remain in compliance with this license.
 
-## 9. Disclaimer of Warranty and Limitation of Liability
+## 10. Disclaimer of Warranty and Limitation of Liability
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
 
 TO THE EXTENT PERMITTED BY APPLICABLE LAW, THE COPYRIGHT HOLDERS AND CONTRIBUTORS WILL NOT BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE, WHETHER IN CONTRACT, TORT, OR OTHERWISE.
+
+END OF TERMS AND CONDITIONS

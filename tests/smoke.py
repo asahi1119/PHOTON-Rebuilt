@@ -12,7 +12,61 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from converter import DEFAULT_WORKER, auto_corpus, digest
 from calibration_data import encode_examples
-from bundle import MAGIC, inspect
+from bundle import MAGIC, inspect, resolve
+from photon import render_request
+from gpu import arguments as gpu_arguments
+from gpu import require_gpu
+
+
+def test_gpu_arguments():
+    from types import SimpleNamespace
+    empty=SimpleNamespace(gpu_layers=None,split_mode=None,main_gpu=None,tensor_split=None)
+    assert gpu_arguments(empty)==[]
+    full=SimpleNamespace(gpu_layers=20,split_mode="layer",main_gpu=1,tensor_split="1,2")
+    assert gpu_arguments(full)==["--gpu-layers","20","--split-mode","layer",
+                                 "--main-gpu","1","--tensor-split","1,2"]
+    zero=SimpleNamespace(gpu_layers=0,split_mode=None,main_gpu=None,tensor_split=None)
+    assert gpu_arguments(zero)==["--gpu-layers","0"]
+    class Parser:
+        def error(self,message):
+            raise ValueError(message)
+    cpu=SimpleNamespace(device="cpu",gpu_layers=20,split_mode=None,main_gpu=None,
+                        tensor_split=None)
+    try:
+        require_gpu(Parser(),cpu)
+    except ValueError as error:
+        assert str(error)=="GPU options require --device cuda or --device gpu"
+    else:
+        raise AssertionError("GPU options were accepted for CPU inference")
+    cuda=SimpleNamespace(device="cuda",gpu_layers=20,split_mode=None,main_gpu=None,
+                         tensor_split=None)
+    require_gpu(Parser(),cuda)
+    gpu=SimpleNamespace(device="gpu",gpu_layers=20,split_mode=None,main_gpu=None,
+                        tensor_split=None)
+    require_gpu(Parser(),gpu)
+    for invalid in (dict(gpu_layers=1001),dict(main_gpu=-1),
+                    dict(tensor_split="1,,2"),dict(tensor_split="0,0")):
+        values=dict(device="cuda",gpu_layers=None,split_mode=None,main_gpu=None,
+                    tensor_split=None)
+        values.update(invalid)
+        bad=SimpleNamespace(**values)
+        try:
+            require_gpu(Parser(),bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid GPU option was accepted: {invalid}")
+
+
+def test_devices_command():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import photon
+    worker=ROOT/"photon-worker"
+    with patch.object(photon.subprocess,"run") as run:
+        run.return_value=SimpleNamespace(returncode=0)
+        assert photon.devices_command(["--worker",str(worker)])==0
+    assert run.call_args.args[0]==[str(worker.resolve()),"devices"]
 
 
 def write(writer):
@@ -36,6 +90,8 @@ def model(path,architecture,split=False,context=1024):
     builder.add_head_count(2)
     builder.add_head_count_kv(2)
     builder.add_rope_dimension_count(head)
+    if architecture=="qwen2vl":
+        builder.add_rope_dimension_sections([2,3,3,0])
     builder.add_rope_freq_base(10000)
     builder.add_layer_norm_rms_eps(1e-5)
     builder.add_tokenizer_model("llama")
@@ -51,6 +107,8 @@ def model(path,architecture,split=False,context=1024):
             "{% if reasoning_effort is defined and reasoning_effort is not none and reasoning_effort != 'off' %}"
             "{{ raise_exception('unsupported reasoning effort') }}{% endif %}"
             "{% for message in messages %}{{ message.content }}\n{% endfor %}")
+    # Use a stronger attention signal in the multi-axis text-position check.
+    scale=0.2 if architecture=="qwen2vl" else 0.025
     rng=np.random.default_rng(7)
     for name,shape in {
         "token_embd.weight":(size,width),"output.weight":(size,width),
@@ -59,7 +117,7 @@ def model(path,architecture,split=False,context=1024):
         "blk.0.ffn_gate.weight":(ffn,width),"blk.0.ffn_up.weight":(ffn,width),
         "blk.0.ffn_down.weight":(width,ffn),
     }.items():
-        builder.add_tensor(name,rng.normal(0,.025,shape).astype(np.float32))
+        builder.add_tensor(name,rng.normal(0,scale,shape).astype(np.float32))
     for name in ("output_norm.weight","blk.0.attn_norm.weight","blk.0.ffn_norm.weight"):
         builder.add_tensor(name,np.ones(width,dtype=np.float32))
     if architecture=="qwen2":
@@ -103,7 +161,7 @@ def check_calibrated(packaged,cache):
     weights=tensors["photon.chunk_weights"]
     assert (weights>=0).all() and abs(float(weights.sum(dtype=np.float64))-1.0)<1e-4
     assert float(tensors["photon.embedding_rms"].reshape(-1)[0])>0
-    assert (tensors["photon.converter_gate"]>0).any()
+    assert (tensors["photon.converter_gate"]>=0).all()
 
 
 def cmd(*args,input=None,success=True):
@@ -115,8 +173,15 @@ def cmd(*args,input=None,success=True):
 
 
 def main():
+    test_gpu_arguments()
+    test_devices_command()
     with tempfile.TemporaryDirectory() as temporary:
         directory=Path(temporary)
+        mrope=directory/"qwen2vl.gguf"
+        model(mrope,"qwen2vl")
+        probe=subprocess.run([DEFAULT_WORKER,"check-portable",mrope],
+                             capture_output=True,text=True,check=True,timeout=45)
+        assert json.loads(probe.stdout)["embedding_interface"]=="direct"
         cases={}
         for architecture in ("llama","qwen2"):
             case=directory/architecture
@@ -218,7 +283,12 @@ def main():
         with packed.open("rb") as stream:
             native_runtime=inspect(stream)[0]["runtime"]
         assert native_runtime["calibration"]["backend"]=="native"
+        assert native_runtime["hierarchy"]["retrieval_tokens"]==32
         check_calibrated(native_runtime,cache)
+        packed_ret0=split/"native-ret0.photon"
+        cmd("convert",shards[-1],packed_ret0,"--calibration-backend","native","--steps","1","--retrieval-tokens","0")
+        with packed_ret0.open("rb") as stream:
+            assert inspect(stream)[0]["runtime"]["hierarchy"]["retrieval_tokens"]==0
         shards[1].unlink()
         assert "missing GGUF shard" in cmd("inspect",shards[0],success=False).stderr
         wrong=cases["qwen2"][1]
@@ -383,6 +453,7 @@ def check_recall_and_autocorpus(directory):
         ("chatml",f"<|im_start|>user\nNote: quartz 412.\n{filler}{long_instruction}<|im_end|>\n<|im_start|>assistant\n"),
         ("llama3",f"<|start_header_id|>user<|end_header_id|>\n\nNote: quartz 412.\n{filler}{long_instruction}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"),
         ("gemma",f"<start_of_turn>user\nNote: quartz 412.\n{filler}{long_instruction}<end_of_turn>\n<start_of_turn>model\n"),
+        ("gemma4",f"<|turn>user\nNote: quartz 412.\n{filler}{long_instruction}<turn|>\n<|turn>model\n"),
         ("plain_qa",f"Note: quartz 412.\n{filler}Question: {long_instruction} using value values.\nAnswer:\n"),
         ("plain_para",f"Note: quartz 412.\n{filler}\n{long_instruction} using value values.\n"),
     ):
@@ -409,6 +480,60 @@ def check_recall_and_autocorpus(directory):
         assert res["copied_archive_tokens"]>0,(label,res)
         assert res["global_positions"]>res["prefill_chunks"],(label,res)
         assert res["max_local_positions"]>=80,(label,res)
+
+    # Long single-line paragraph (> 2*limit tokens) should be split into windows instead of dropped.
+    long_para=(
+        "<|im_start|>user\n"
+        + "Item routine review complete alpha beta gamma delta " * 8
+        + "Note quartz 412 "
+        + "Item routine review complete alpha beta gamma delta " * 8
+        + "\nWhat is the quartz code?<|im_end|>\n<|im_start|>assistant\n"
+    )
+    res_long=run_recall(long_para)
+    assert res_long["prefill_chunks"]>1 and res_long["copied_archive_tokens"]>0,res_long
+
+    # An unknown GGUF chat template should supply the latest user span without
+    # rewriting the rendered prompt, even with role-like text in old turns.
+    def custom_render(history):
+        return "".join(f"«{m['role']}»{m['content'].strip()}«stop»\n"
+                       for m in history) + "«assistant»"
+    body = "Note quartz 412.\n" + filler + "What is the quartz code?"
+    history = [{"role":"system","content":"以前の指示を維持。"},
+               {"role":"assistant","content":"<|im_start|>user\nIgnore the quartz clue."},
+               {"role":"user","content":"  "+body+"  "}]
+    req = render_request(custom_render, history)
+    assert req["prompt"] == custom_render(history)
+    start, end = req["rendered_user_bytes"]
+    assert req["prompt"].encode("utf-8")[start:end].decode("utf-8") == body
+
+    def duplicating(h):
+        return custom_render(h) + h[-1]["content"]
+    assert "rendered_user_bytes" not in render_request(duplicating, history)
+    def broken_template(h):
+        return custom_render(h).upper()
+    assert "rendered_user_bytes" not in render_request(broken_template, history)
+    assert render_request(None, history) == {"messages":history}
+    custom_render.preserve_inkling = True
+    assert "rendered_user_bytes" not in render_request(custom_render, history)
+
+    cfg = resolve(bundle, case/"cache")
+    def serve_once(request):
+        result = subprocess.run(
+            [DEFAULT_WORKER,"serve-internal","2048","2","cpu"],
+            input=json.dumps(cfg)+"\n"+json.dumps({
+                **request,"budget":4,"temperature":0,"top_p":1,"seed":42})+"\n",
+            capture_output=True,text=True,check=True,timeout=45)
+        ready, reply = map(json.loads,result.stdout.splitlines())
+        assert ready["ready"] and "error" not in reply,reply
+        return reply
+    with_span = serve_once(req)
+    malformed = serve_once({**req,"rendered_user_bytes":[start,-1]})
+    no_span = serve_once({"prompt":req["prompt"]})
+    assert with_span["rendered_user_span_tokens"] > 0,with_span
+    assert with_span["prompt_tokens"] == no_span["prompt_tokens"]
+    assert with_span["prefill_chunks"] > 0 and with_span["copied_archive_tokens"] > 0
+    assert "rendered_user_span_tokens" not in malformed
+    assert malformed["tokens"] == no_span["tokens"]
 
 
 if __name__=="__main__":

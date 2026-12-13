@@ -11,6 +11,7 @@ import tempfile
 import numpy as np
 
 from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, GGUFValueType
+from gpu import add_arguments, arguments as gpu_arguments, require_gpu
 
 FORMATS = {"inkling2_photon","photon_hiergen"}
 PORTABLE = "photon-hiergen-portable-v1"
@@ -349,7 +350,8 @@ def run(args):
     from bundle import resolve
     config=resolve(args.bundle,args.bundle_cache)
     with subprocess.Popen([str(args.worker.resolve()),"run-internal",
-                           str(args.max_tokens),str(args.threads),args.device],
+                           str(args.max_tokens),str(args.threads),args.device,
+                           *gpu_arguments(args)],
                           stdin=subprocess.PIPE,encoding="utf-8") as process:
         process.communicate(json.dumps(config,ensure_ascii=False)+"\n"+sys.stdin.read())
         return process.returncode
@@ -385,10 +387,13 @@ def main():
     start.add_argument("bundle",type=Path)
     start.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     start.add_argument("--device",choices=("cpu","cuda","gpu"),default="cpu")
+    add_arguments(start)
     start.add_argument("--threads",type=int,default=4)
     start.add_argument("--max-tokens",type=int,default=128)
     args=parser.parse_args()
     try:
+        if args.command=="run":
+            require_gpu(parser,args)
         if args.command=="inspect":
             print(json.dumps(inspect(args.gguf),ensure_ascii=False,indent=2))
         elif args.command=="convert":
