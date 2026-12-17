@@ -2189,19 +2189,66 @@ public:
         }
         const bool head_asks = head_end > turn.begin && asks(words(turn.begin, head_end));
         if (head_asks) take(turn.begin, head_end);
-        // The request is the last paragraph of the turn, unless only the head
-        // reads as one (a question mark or a request word).
         const int turn_end = turn.header >= 0 ? turn.end : static_cast<int>(prompt.size());
-        std::string question = words(std::max(query_begin, turn.begin), turn_end);
+        // The request after a document can be longer than its last lines: a
+        // question with its choices, then a line on the answer's format. Its
+        // paragraphs are read back from the end of the turn to the one that
+        // asks, within block_limit tokens. That block stays exact, and the
+        // paragraph that asks ranks the lines. With only the last paragraph,
+        // LongBench v2's prompt ranked lines against "Format your response
+        // as follows" and often left the choices out of the window. A
+        // paragraph with a question mark is the question; "answer" in a line
+        // on the format also reads as a request, so it counts only without one.
+        int block_begin = -1, ask_end = -1;
+        {
+            const int block_limit = std::min(1024, capacity / 2);
+            const int turn_begin = turn.header >= 0 ? turn.begin : first;
+            std::vector<int> starts;
+            int newlines = 0;
+            for (int i = std::max(turn_begin, turn_end - block_limit - 256); i < turn_end; ++i) {
+                if (llama_vocab_is_control(vocab, prompt[i])) {
+                    newlines = 2;
+                    continue;
+                }
+                const auto & t = text(prompt[i]);
+                if (newlines >= 2 && t.find_first_not_of(" \t\r\n") != std::string::npos) starts.push_back(i);
+                for (const char c : t) {
+                    if (c == '\n') ++newlines;
+                    else if (c != ' ' && c != '\t' && c != '\r') newlines = 0;
+                }
+            }
+            const auto marked = [](const std::string & paragraph) {
+                return paragraph.find('?') != std::string::npos || paragraph.find("？") != std::string::npos;
+            };
+            for (const bool strict : {true, false}) {
+                for (int k = static_cast<int>(starts.size()) - 1; k >= 0 && turn_end - starts[k] <= block_limit; --k) {
+                    const int paragraph_end = k + 1 < static_cast<int>(starts.size()) ? starts[k + 1] : turn_end;
+                    const auto paragraph = words(starts[k], paragraph_end);
+                    if (strict ? marked(paragraph) : asks(paragraph)) {
+                        block_begin = starts[k];
+                        ask_end = paragraph_end;
+                        break;
+                    }
+                }
+                if (block_begin >= 0) break;
+            }
+        }
+        if (block_begin >= 0) take(block_begin, end);
+        // Without such a block, the request is the last paragraph of the
+        // turn, unless only the head reads as one (a question mark or a
+        // request word).
+        std::string question = block_begin >= 0 ? words(block_begin, ask_end)
+                                                : words(std::max(query_begin, turn.begin), turn_end);
         if (const auto last = question.find_last_not_of(" \t\r\n"); last != std::string::npos) {
             question.resize(last + 1);
             // The lines before it are usually the end of the document, and
             // would pull the query toward them.
-            if (const auto paragraph = question.rfind("\n\n"); paragraph != std::string::npos) {
+            if (const auto paragraph = question.rfind("\n\n"); block_begin < 0 && paragraph != std::string::npos) {
                 question.erase(0, paragraph + 2);
             }
         }
-        int term_begin = std::max(query_begin, 0), term_end = static_cast<int>(prompt.size());
+        int term_begin = block_begin >= 0 ? block_begin : std::max(query_begin, 0);
+        int term_end = block_begin >= 0 ? ask_end : static_cast<int>(prompt.size());
         if (head_asks && head_end < std::max(query_begin, turn.begin) && !asks(question)) {
             question = words(turn.begin, head_end);
             term_begin = turn.begin;
@@ -4531,6 +4578,41 @@ static int worker_main(int argc, char ** argv) {
                 const auto scores = ranker.scores(request.at("query").get<std::string>(),
                                                   request.at("texts").get<std::vector<std::string>>());
                 std::cout << json{{"scores", scores}}.dump() << std::endl;
+            }
+            llama_backend_free();
+        } else if (argc == 4 && std::string(argv[1]) == "extract-words") {
+            // Offline inspection of the exact window: each stdin line
+            // {"prompt", "request"} gets {"question", "kept_tokens", "kept"}:
+            // the text that ranked the lines and the prompt's own tokens that
+            // the window keeps, as HierGen's extract chooses them by words.
+            llama_backend_init();
+            auto params = llama_model_default_params();
+            params.vocab_only = true;
+            Model vocabulary(llama_model_load_from_file(argv[2], params), llama_model_free);
+            require(bool(vocabulary), "could not load the model's vocabulary");
+            const auto * vocab = llama_model_get_vocab(vocabulary.get());
+            const int capacity = argument(argv[3], 16, 1 << 20);
+            for (std::string line; std::getline(std::cin, line);) {
+                if (line.empty()) continue;
+                const auto request = json::parse(line);
+                const auto text = request.at("prompt").get<std::string>();
+                const int count = -llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()), nullptr, 0, false, true);
+                std::vector<llama_token> ids(count);
+                require(llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()), ids.data(), count, false, true) == count,
+                        "could not tokenize the prompt");
+                PromptRecall recall(vocab, ids, 32);
+                const int requested = request.value("request", 32);
+                const int start = recall.request_start(requested);
+                const auto kept = recall.extract(1, start, capacity, recall.request_start(64));
+                std::string kept_text;
+                for (const auto token : kept) {
+                    char buffer[256];
+                    const int n = llama_token_to_piece(vocab, token, buffer, sizeof buffer, 0, false);
+                    if (n > 0) kept_text.append(buffer, n);
+                }
+                std::cout << json{{"question", recall.last_question}, {"kept_tokens", kept.size()},
+                                  {"prompt_tokens", ids.size()}, {"kept", kept_text}}.dump(-1, ' ', false,
+                                  json::error_handler_t::replace) << std::endl;
             }
             llama_backend_free();
         } else if (argc >= 5 && std::string(argv[1]) == "serve-internal") {
