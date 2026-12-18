@@ -251,6 +251,38 @@ In an input longer than `--exact-tokens`, when the last paragraph does not read 
 | 〃 | Default (word vectors) | 48/48 | about 10.1 s |
 | 〃 | With `--selector`, before → after | 38/48 → 47/48 | about 10.5 s |
 
+### Questions with choices after a document
+
+A request after a long document can be longer than its last paragraph: a question, its choices, then a line on the answer's format. The lines kept exact used to be ranked against that last line alone ("Format your response as follows…"), and the question and its choices could fall out of the window. Now the engine reads the request's paragraphs back from the end, up to 1,024 tokens (or half of `--exact-tokens`), to the one with a question mark (or, without one, the one that reads as a request). That block stays exact, and its question ranks the lines.
+
+We measured 90 random questions of LongBench v2's short set (seed 1, four choices, so chance is 22.5) on an L4 (Google Colab), with word vectors:
+
+| Mode | Before | After | Per question |
+| --- | --- | --- | --- |
+| `--exact-tokens 2048`, no `--search` | 19/90 | 30/90 | about 4.2 s |
+| `--exact-tokens 2048`, `--search 4` | 35/90 | 39/90 | about 7.7 s |
+| 〃, `--selector` 0.6B | 27/90 | 37/90 | about 8.4 s |
+| `--exact-tokens 4096`, `--search 4` | — | 43/90 | about 10.6 s |
+
+Reading nearly all of each input exactly (`--exact-tokens 32768`, before the change) answered 41/90 in about 41 s. Only the gain without `--search` is clearly more than chance (18 questions better, 7 worse); 90 questions cannot separate the other differences.
+
+### A smaller KV cache (`--kv-type`)
+
+`--kv-type q4_0` stores the keys and values of the generation contexts in 4 bits instead of 16 (`q8_0`: 8 bits; default `f16`). llama.cpp rotates quantized keys and values by a Walsh-Hadamard matrix before storing them, so one large channel no longer sets the scale of a whole block (the idea behind rotation-based KV quantization such as TurboQuant). CUDA's flash attention covers `f16`, `q8_0` and `q4_0` when keys and values share the type; a pair such as `q8_0/q4_0` (keys/values) needs llama.cpp built with `GGML_CUDA_FA_ALL_QUANTS`.
+
+The same 90 LongBench v2 questions, word vectors and `--search 4`, on an L4:
+
+| KV cache | `--exact-tokens` | Correct | Median per question | Peak GPU memory |
+| --- | --- | --- | --- | --- |
+| `f16` | 4096 | 43/90 | 10.5 s | 10,076 MiB |
+| `q8_0` | 4096 | 42/90 | 10.4 s | 9,740 MiB |
+| `q4_0` | 4096 | 43/90 | 10.6 s | 9,556 MiB |
+| `q4_0` without the rotation (`LLAMA_ATTN_ROT_DISABLE=1`) | 4096 | 35/90 | 10.3 s | 9,548 MiB |
+| `f16` | 8192 | 42/90 | 15.9 s | 10,592 MiB |
+| `q4_0` | 8192 | 45/90 | 16.0 s | 9,736 MiB |
+
+`q4_0` lost nothing against `f16` (3 questions better, 3 worse). Without the rotation it lost clearly (1 better, 9 worse). With `q4_0`, an exact window of 8192 tokens takes less memory than 4096 in `f16`. The saving is 0.3 to 0.9 GB, because PHOTON already replaces most of a long prompt with latents and the weights (about 8.6 GB) take most of the memory. Our lookups among similar records (72 questions) and the 20 reworded lookups were answered as often with `q8_0` and `q4_0` as with `f16` (65/72 and 19/20).
+
 ## Select a GGUF and convert it to `.photon`
 
 1. Run `./shino-engine` in a terminal.
@@ -317,6 +349,7 @@ On first launch, the engine verifies the weights and extracts them to `.photon/b
 | `chat ... --selector ... --selector-resident` | Keep the embedding model loaded (faster, but it keeps holding GPU memory) |
 | `chat ... --line-rewrites FILE.json` | Also rank each line by rewrites of it made beforehand |
 | `chat ... --search 4` | In a long prompt, let the model search the input by meaning or exact text up to this many times before it answers (default 0: off) |
+| `chat ... --kv-type q4_0` | Keep the KV cache in 4 bits (`q8_0`: 8 bits; default `f16`). llama.cpp rotates it first; LongBench v2 kept its accuracy |
 | `chat ... --bundle-cache ./cache` | Choose an extraction cache |
 | `python3 converter.py inspect model.gguf` | Show the GGUF architecture and tensor metadata |
 | `/clear` | Clear the current chat history |

@@ -59,6 +59,15 @@ static bool any_gpu = false;
 // faster in larger batches (see the serve-internal defaults).
 static int prompt_batch = 256;
 
+// Cache types of K and V in the generation contexts (SHINO_KV_TYPE, such as
+// q8_0, or q8_0/q4_0 for K and V). llama.cpp rotates quantized K and V by a
+// Walsh-Hadamard matrix before storing them, so one large channel spreads
+// across the head instead of setting a whole block's scale. CUDA's flash
+// attention, which quantized V needs, covers f16, q8_0 and q4_0 when K and V
+// share the type; other pairs need GGML_CUDA_FA_ALL_QUANTS.
+static ggml_type kv_type_k = GGML_TYPE_F16;
+static ggml_type kv_type_v = GGML_TYPE_F16;
+
 // Greedy replies check up to this many tokens copied from earlier text at
 // once (prompt lookup, see lookup_draft). 0 turns it off.
 static int lookup_tokens = 0;
@@ -80,6 +89,24 @@ static void require(bool ok, const char * message) {
     if (!ok) {
         throw std::runtime_error(message);
     }
+}
+
+// "f16", "q8_0", ... for SHINO_KV_TYPE, by ggml's own names.
+static ggml_type kv_cache_type(const std::string & name) {
+    for (const ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0,
+                                 GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
+        if (name == ggml_type_name(type)) return type;
+    }
+    throw std::runtime_error("SHINO_KV_TYPE: unknown cache type " + name + " (f16, bf16, q8_0, q5_1, q5_0, q4_1, q4_0)");
+}
+
+// The K/V cache types a context uses, as its results report them.
+static std::string kv_type_name(bool compact_kv = false) {
+    const auto name = [compact_kv](ggml_type type) {
+        return std::string(ggml_type_name(compact_kv && !ggml_is_quantized(type) ? GGML_TYPE_Q8_0 : type));
+    };
+    const auto k = name(kv_type_k), v = name(kv_type_v);
+    return k == v ? k : k + "/" + v;
 }
 
 static int argument(const char * value, int min, int max) {
@@ -699,10 +726,10 @@ public:
         params.n_outputs_max = max_outputs ? std::max(max_outputs, static_cast<uint32_t>(sequences)) : 0;
         params.n_threads = params.n_threads_batch = threads;
         params.n_rs_seq = rollback;
-        if (compact_kv) {
-            params.type_k = GGML_TYPE_Q8_0;
-            params.type_v = GGML_TYPE_Q8_0;
-        }
+        // compact_kv halves a 16-bit cache when the full one does not fit; a
+        // quantized choice of SHINO_KV_TYPE is already that small or smaller.
+        params.type_k = compact_kv && !ggml_is_quantized(kv_type_k) ? GGML_TYPE_Q8_0 : kv_type_k;
+        params.type_v = compact_kv && !ggml_is_quantized(kv_type_v) ? GGML_TYPE_Q8_0 : kv_type_v;
         params.embeddings = output_embeddings;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
         require(!use_graph_hidden || !callback, "graph hidden extraction already uses the backend callback");
@@ -3498,7 +3525,7 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
             {"first_seconds", std::chrono::duration<double>(sampled_first - started).count()},
             {"decode_seconds", std::chrono::duration<double>(sampled_last - sampled_first).count()},
             {"total_seconds", std::chrono::duration<double>(Clock::now() - started).count()},
-            {"kv_type", compact_kv ? "q8_0" : "f16"}};
+            {"kv_type", kv_type_name(compact_kv)}};
 }
 
 static json recgen(Weights & weights, llama_model * model, const std::vector<llama_token> & prompt,
@@ -4217,6 +4244,12 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     if (options.gpu) {
         prompt_batch = 512;
         lookup_tokens = 4;
+    }
+    if (const char * kv = std::getenv("SHINO_KV_TYPE")) {
+        const std::string types(kv);
+        const auto slash = types.find('/');
+        kv_type_k = kv_cache_type(types.substr(0, slash));
+        kv_type_v = slash == std::string::npos ? kv_type_k : kv_cache_type(types.substr(slash + 1));
     }
     if (const char * batch = std::getenv("SHINO_PROMPT_BATCH")) {
         prompt_batch = argument(batch, 1, 8192);

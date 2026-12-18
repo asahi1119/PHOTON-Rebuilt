@@ -1471,6 +1471,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             {"coarse_seconds", std::chrono::duration<double>(coarse_read - before_prefill).count()},
             {"select_seconds", select_seconds},
             {"rank_seconds", recall.rank_seconds},
+            {"kv_type", kv_type_name()},
             // The text that ranked the exact lines (for inspection), at most
             // 600 bytes, cut at a UTF-8 character boundary.
             {"ranked_question", [&] {

@@ -3,6 +3,7 @@ import argparse
 import codecs
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 from uuid import uuid4
 import re
@@ -92,10 +93,14 @@ def render_request(render, history, *, header_first=False):
     return request
 
 
-def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False):
+def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False,
+         kv_type="f16"):
     command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
+    environment=dict(os.environ)
+    if kv_type!="f16":
+        environment["SHINO_KV_TYPE"]=kv_type
     with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                           encoding="utf-8",bufsize=1) as proc:
+                           encoding="utf-8",bufsize=1,env=environment) as proc:
         try:
             proc.stdin.write(json.dumps(config,ensure_ascii=False)+"\n")
             proc.stdin.flush()
@@ -183,6 +188,9 @@ def chat_command(argv):
                         help="with --search: always search first, for the line the model expects to find")
     parser.add_argument("--search-check",action="store_true",
                         help="with --search: show the lines that contain the first answer, then answer again")
+    parser.add_argument("--kv-type",default="f16",
+                        help="cache type of keys and values: f16 (default), q8_0 or q4_0 (8 or 4 bits; llama.cpp "
+                             "rotates them first). K/V such as q8_0/q4_0 needs llama.cpp built with GGML_CUDA_FA_ALL_QUANTS")
     parser.add_argument("--prompt")
     parser.add_argument("--header-first", action="store_true",
                         help="Prefill eligible chat role tokens before the learned HierGen prefix")
@@ -206,6 +214,9 @@ def chat_command(argv):
         parser.error("--search must be between 0 and 8")
     if (args.search_guess or args.search_check) and not args.search:
         parser.error("--search-guess and --search-check need --search")
+    kv_types=args.kv_type.split("/")
+    if len(kv_types)>2 or any(t not in ("f16","bf16","q8_0","q5_1","q5_0","q4_1","q4_0") for t in kv_types):
+        parser.error("--kv-type must be f16, bf16, q8_0, q5_1, q5_0, q4_1 or q4_0, or K/V such as q8_0/q4_0")
     if "hierarchy" in config:
         config["hierarchy"]["exact_tokens"]=exact
         if args.selector is not None:
@@ -219,7 +230,7 @@ def chat_command(argv):
             config["hierarchy"]["search_check"]=args.search_check
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
-         gpu_arguments(args), header_first=args.header_first)
+         gpu_arguments(args), header_first=args.header_first, kv_type=args.kv_type)
     return 0
 
 
