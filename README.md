@@ -283,6 +283,8 @@ The same 90 LongBench v2 questions, word vectors and `--search 4`, on an L4:
 
 `q4_0` lost nothing against `f16` (3 questions better, 3 worse). Without the rotation it lost clearly (1 better, 9 worse). With `q4_0`, an exact window of 8192 tokens takes less memory than 4096 in `f16`. The saving is 0.3 to 0.9 GB, because PHOTON already replaces most of a long prompt with latents and the weights (about 8.6 GB) take most of the memory. Our lookups among similar records (72 questions) and the 20 reworded lookups were answered as often with `q8_0` and `q4_0` as with `f16` (65/72 and 19/20).
 
+On an RTX 4070 (12 GB, Windows, desktop apps holding 1.5 to 2.2 GB) every setting fit without spilling into shared memory. `f16` with 4096 tokens answered 41/90 (median 6.5 s), `q4_0` with 4096 39/90 (6.4 s) and `q4_0` with 8192 37/90 (10.2 s); the whole GPU peaked at 11.5, 11.0 and 11.4 GB. Counted on both GPUs, `q4_0` turned 6 questions right and 8 wrong against `f16`, and neither GPU gained from the 8192-token window (the 45/90 on the L4 was 37/90 on the 4070). Use `--kv-type q4_0` to make room in GPU memory, not to answer more.
+
 ## Select a GGUF and convert it to `.photon`
 
 1. Run `./shino-engine` in a terminal.
@@ -349,7 +351,7 @@ On first launch, the engine verifies the weights and extracts them to `.photon/b
 | `chat ... --selector ... --selector-resident` | Keep the embedding model loaded (faster, but it keeps holding GPU memory) |
 | `chat ... --line-rewrites FILE.json` | Also rank each line by rewrites of it made beforehand |
 | `chat ... --search 4` | In a long prompt, let the model search the input by meaning or exact text up to this many times before it answers (default 0: off) |
-| `chat ... --kv-type q4_0` | Keep the KV cache in 4 bits (`q8_0`: 8 bits; default `f16`). llama.cpp rotates it first; LongBench v2 kept its accuracy |
+| `chat ... --kv-type q4_0` | Keep the KV cache in 4 bits (`q8_0`: 8 bits; default `f16`). llama.cpp rotates it first; LongBench v2 kept its accuracy (it makes room, it does not answer more) |
 | `chat ... --bundle-cache ./cache` | Choose an extraction cache |
 | `python3 converter.py inspect model.gguf` | Show the GGUF architecture and tensor metadata |
 | `/clear` | Clear the current chat history |
